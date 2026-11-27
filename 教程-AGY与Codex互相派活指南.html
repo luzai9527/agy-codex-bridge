@@ -1,0 +1,1141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AGY ⇄ Codex 双端桥接指南：在 Antigravity 里直接派活给 GPT</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f5f5f0;
+      --paper: #fcfcf8;
+      --surface-2: #f1f3ec;
+      --ink: #222d2a;
+      --muted: #5c6963;
+      --line: #d2d9cf;
+      --accent: #26634d;
+      --accent-ink: #ffffff;
+      --soft: #e5eee4;
+      --warn: #85591b;
+      --warn-bg: #f5ead5;
+      --risk: #b42318;
+      --risk-bg: #fce8e6;
+      --focus: #2169b6;
+      --deer-bg: #fbf4ea;
+      --deer-line: #dfbfa0;
+      --deer-ink: #7a4b32;
+      --deer-blush: #f2a7a0;
+      --code-bg: #eef2eb;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --bg: #17201c;
+        --paper: #1e2a23;
+        --surface-2: #24332b;
+        --ink: #e5ebe4;
+        --muted: #b0bfb3;
+        --line: #405346;
+        --accent: #91c6a4;
+        --accent-ink: #122019;
+        --soft: #283c2d;
+        --warn: #e4c28c;
+        --warn-bg: #342d21;
+        --risk: #f3a6a5;
+        --risk-bg: #3a2323;
+        --focus: #a4cbff;
+        --deer-bg: #2a241f;
+        --deer-line: #6d5440;
+        --deer-ink: #e8c7ab;
+        --deer-blush: #d68580;
+        --code-bg: #141c18;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      font-size: 16px;
+      line-height: 1.75;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration-thickness: 1.5px;
+      text-underline-offset: 3px;
+      overflow-wrap: anywhere;
+    }
+
+    :focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 3px;
+    }
+
+    .page-shell {
+      max-width: 1020px;
+      margin: 0 auto;
+      padding: 24px 16px 48px;
+      display: grid;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 28px;
+      align-items: start;
+    }
+
+    .toc-nav {
+      position: sticky;
+      top: 20px;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 16px;
+      font-size: 0.9rem;
+    }
+
+    .toc-title {
+      margin: 0 0 10px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    .toc-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .toc-list a {
+      display: flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      text-decoration: none;
+      color: var(--ink);
+    }
+
+    .toc-list a:hover {
+      background: var(--soft);
+      color: var(--accent);
+    }
+
+    .content-paper {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 32px 36px;
+      min-width: 0;
+    }
+
+    .prose-col {
+      max-width: 72ch;
+    }
+
+    .eyebrow {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 6px;
+      background: var(--soft);
+      color: var(--accent);
+      font-size: 0.82rem;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }
+
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(1.55rem, 2.5vw, 2.05rem);
+      line-height: 1.28;
+      font-weight: 750;
+    }
+
+    h2 {
+      margin: 40px 0 14px;
+      padding-top: 22px;
+      border-top: 1px solid var(--line);
+      font-size: 1.32rem;
+      line-height: 1.35;
+    }
+
+    h3 {
+      margin: 24px 0 10px;
+      font-size: 1.06rem;
+      line-height: 1.4;
+    }
+
+    p {
+      margin: 0 0 14px;
+      max-width: 72ch;
+    }
+
+    ul, ol {
+      margin: 0 0 16px;
+      padding-left: 22px;
+      max-width: 72ch;
+    }
+
+    li + li {
+      margin-top: 6px;
+    }
+
+    code {
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--code-bg);
+      padding: 2px 6px;
+      border-radius: 4px;
+      overflow-wrap: anywhere;
+    }
+
+    .lead-summary {
+      background: var(--soft);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 18px 20px;
+      margin: 18px 0 22px;
+    }
+
+    .lead-summary p:last-child {
+      margin-bottom: 0;
+    }
+
+    .callout {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 14px 18px;
+      margin: 16px 0 20px;
+      background: var(--surface-2);
+    }
+
+    .callout-warn {
+      background: var(--warn-bg);
+      border-color: var(--warn);
+    }
+
+    .callout-title {
+      font-weight: 700;
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      font-size: 0.88rem;
+      color: var(--muted);
+      margin-bottom: 18px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      max-width: 100%;
+      margin: 14px 0 22px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.93rem;
+      text-align: left;
+      min-width: 540px;
+    }
+
+    th, td {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    th {
+      background: var(--surface-2);
+      font-weight: 700;
+    }
+
+    .tag-ok, .tag-opt {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 5px;
+      font-size: 0.8rem;
+      font-weight: 600;
+    }
+
+    .tag-ok {
+      background: var(--soft);
+      color: var(--accent);
+    }
+
+    .tag-opt {
+      background: var(--warn-bg);
+      color: var(--warn);
+    }
+
+    /* Segmented mode switcher */
+    .mode-switcher {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 5px;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      margin: 12px 0 16px;
+    }
+
+    .mode-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.92rem;
+      font-weight: 600;
+      min-height: 44px;
+      padding: 8px 14px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+    }
+
+    .mode-btn:hover {
+      background: var(--paper);
+    }
+
+    .mode-btn[aria-selected="true"] {
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    .mode-panel {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 18px 20px;
+      background: var(--surface-2);
+      margin-bottom: 22px;
+    }
+
+    .mode-panel[hidden] {
+      display: none;
+    }
+
+    /* Diagram container */
+    .diagram-box {
+      margin: 18px 0 24px;
+      padding: 16px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface-2);
+      overflow-x: auto;
+    }
+
+    .diagram-box svg {
+      display: block;
+      width: 100%;
+      max-width: 720px;
+      height: auto;
+      margin: 0 auto;
+    }
+
+    .diagram-caption {
+      margin: 10px 0 0;
+      font-size: 0.86rem;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    /* Code blocks with copy */
+    .code-block {
+      margin: 12px 0 18px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--code-bg);
+      overflow: hidden;
+    }
+
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 10px 6px 14px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface-2);
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .copy-btn {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: var(--paper);
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.82rem;
+      font-weight: 600;
+      min-height: 44px;
+      min-width: 78px;
+      padding: 0 12px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .copy-btn[data-copied="true"] {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 0.86rem;
+      line-height: 1.55;
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+      font-size: inherit;
+      overflow-wrap: normal;
+    }
+
+    /* Ego recommendation box */
+    .ego-spot {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 20px 22px;
+      background: var(--soft);
+      margin: 18px 0 22px;
+    }
+
+    .ego-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-top: 14px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 10px 18px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      text-decoration: none;
+      font-weight: 650;
+      font-size: 0.94rem;
+    }
+
+    .btn-primary:hover {
+      opacity: 0.92;
+    }
+
+    /* Prompt quote cards */
+    .prompt-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      margin: 14px 0 22px;
+    }
+
+    .prompt-item {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px 16px;
+      background: var(--surface-2);
+    }
+
+    .prompt-item-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 8px;
+      font-weight: 700;
+      font-size: 0.95rem;
+    }
+
+    .prompt-text {
+      margin: 0;
+      font-size: 0.94rem;
+    }
+
+    /* Details / collapsible */
+    details {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px 16px;
+      margin: 16px 0;
+      background: var(--surface-2);
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 700;
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+      list-style: none;
+    }
+
+    summary::-webkit-details-marker {
+      display: none;
+    }
+
+    summary::before {
+      content: "▸";
+      display: inline-block;
+      margin-right: 8px;
+      transition: transform 150ms ease;
+    }
+
+    details[open] > summary::before {
+      transform: rotate(90deg);
+    }
+
+    /* Cute Luzai Watermark Easter Egg */
+    .luzai-footer {
+      margin-top: 44px;
+      padding-top: 24px;
+      border-top: 1px dashed var(--line);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      text-align: center;
+    }
+
+    .luzai-note {
+      margin: 0;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    .deer-stamp-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      min-height: 44px;
+      padding: 8px 16px 8px 12px;
+      border-radius: 12px;
+      border: 1.5px solid var(--deer-line);
+      background: var(--deer-bg);
+      color: var(--deer-ink);
+      font: inherit;
+      cursor: pointer;
+      transition: transform 160ms ease, border-color 160ms ease;
+    }
+
+    .deer-stamp-btn:hover {
+      transform: translateY(-2px);
+      border-color: var(--deer-ink);
+    }
+
+    .deer-stamp-btn:active {
+      transform: scale(0.98);
+    }
+
+    .deer-stamp-text {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      line-height: 1.3;
+    }
+
+    .deer-stamp-title {
+      font-size: 0.9rem;
+      font-weight: 700;
+    }
+
+    .deer-stamp-sub {
+      font-size: 0.76rem;
+      opacity: 0.85;
+    }
+
+    .deer-bubble {
+      max-width: 44ch;
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--deer-line);
+      background: var(--deer-bg);
+      color: var(--deer-ink);
+      font-size: 0.88rem;
+      line-height: 1.55;
+    }
+
+    .deer-bubble[hidden] {
+      display: none;
+    }
+
+    .deer-badge {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 7px;
+      border-radius: 6px;
+      background: var(--deer-blush);
+      color: #4a231c;
+      font-size: 0.75rem;
+      font-weight: 700;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .mode-btn, .deer-stamp-btn, summary::before { transition: none; }
+      .deer-stamp-btn:hover { transform: none; }
+    }
+
+    @media (max-width: 760px) {
+      .page-shell {
+        grid-template-columns: 1fr;
+        gap: 16px;
+        padding: 14px 12px 36px;
+      }
+      .toc-nav {
+        position: static;
+        padding: 12px 14px;
+      }
+      .toc-list {
+        flex-direction: row;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .toc-list a {
+        padding: 6px 10px;
+        font-size: 0.84rem;
+        background: var(--surface-2);
+      }
+      .content-paper {
+        padding: 20px 16px;
+      }
+    }
+
+    @media print {
+      body {
+        background: #ffffff;
+        color: #000000;
+      }
+      .page-shell {
+        display: block;
+        max-width: 100%;
+        padding: 0;
+      }
+      .toc-nav, .copy-btn, .mode-switcher {
+        display: none !important;
+      }
+      .content-paper {
+        border: none;
+        padding: 0;
+        background: #ffffff;
+      }
+      .mode-panel[hidden] {
+        display: block !important;
+      }
+      details > * {
+        display: block;
+      }
+      .table-wrap {
+        overflow: visible;
+        border: 1px solid #cccccc;
+      }
+      table {
+        min-width: 0;
+      }
+      .lead-summary, .diagram-box, .prompt-item, .ego-spot, .luzai-footer {
+        break-inside: avoid;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="page-shell">
+    <nav class="toc-nav" aria-label="页面导航">
+      <p class="toc-title">目录导航</p>
+      <ul class="toc-list">
+        <li><a href="#overview">1. 核心概览与模式</a></li>
+        <li><a href="#architecture">2. 为什么走前端直连</a></li>
+        <li><a href="#ego-lite">3. 顺手安利 Ego Lite</a></li>
+        <li><a href="#setup">4. 五步快速上手</a></li>
+        <li><a href="#prompts">5. 实战对话话术</a></li>
+        <li><a href="#troubleshooting">6. 排障与救火表</a></li>
+        <li><a href="#cli-ref">7. 完整命令速查</a></li>
+      </ul>
+    </nav>
+
+    <main class="content-paper">
+      <div class="prose-col">
+        <span class="eyebrow">AGY ⇄ Codex Skill 分享版</span>
+        <h1>AGY ⇄ Codex 双端桥接指南：在 Antigravity 里直接派活给 GPT 并互相协作</h1>
+        <div class="meta-strip">
+          <span>适用系统：macOS</span>
+          <span>Python：3.9+（零第三方包）</span>
+          <span>数据路径：本机隔离存储</span>
+        </div>
+
+        <div class="lead-summary" id="overview">
+          <p><strong>一句话能力：</strong>把 <code>agy-codex-bridge</code> 装进 Skill 目录后，你可以直接在 <strong>Antigravity (AGY)</strong> 对话框里把同目录任务派给 <strong>Codex Desktop (GPT)</strong> 真实桌面窗口干活，再把 GPT 的结果自动抓回 AGY；同样也支持从 Codex 反向派活给 AGY。</p>
+          <p><strong>前置边界先说清：</strong>不默认你有 Ego，零额外插件即可开箱用 <code>--wait</code> 闭环；所有通信都在本机完成，但需已安装并启动 <strong>AGY Desktop</strong> 与 <strong>Codex Desktop</strong>（暂不支持 Windows 命名管道）。</p>
+        </div>
+
+        <h2>1. 两种模式怎么选？（不默认你有 Ego）</h2>
+        <p>这套桥从设计上就把“免浏览器”和“装了 Ego 浏览器”拆成了两档，你先按自己机器现状选一档直接开跑：</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>对比维度</th>
+                <th>免 Ego 开箱模式（默认，0 额外软件）</th>
+                <th>搭配 Ego Lite 满血模式（可选推荐）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>所需软件</strong></td>
+                <td><span class="tag-ok">开箱即用</span> macOS + AGY + Codex + Python 3.9+</td>
+                <td><span class="tag-opt">加装免费插件</span> 上述环境 + <a href="https://lite.ego.app/" target="_blank" rel="noopener noreferrer">Ego Lite 浏览器</a></td>
+              </tr>
+              <tr>
+                <td><strong>AGY → Codex 派活</strong></td>
+                <td>毫秒级直连 Codex Unix Socket（支持运行中 <code>turn/steer</code> 插队、空闲 <code>turn/start</code>）</td>
+                <td>同左（完全一致）</td>
+              </tr>
+              <tr>
+                <td><strong>AGY 收回 GPT 结论</strong></td>
+                <td>派活时带上 <code>--wait</code>，自动阻塞监听 Codex 原生 <code>thread/read</code> 与本地收件箱，干完立刻返回正文</td>
+                <td>支持 <code>--wait</code>，也支持不等直接让 GPT 干完后主动唤醒 AGY</td>
+              </tr>
+              <tr>
+                <td><strong>Codex → AGY 主动派活</strong></td>
+                <td>自动写入本机收件箱（不报错），你在 AGY 说“收一下 Codex 消息”即可读取</td>
+                <td><strong>自动冷唤醒！</strong> Ego 后台打开 Remote Control 往空闲 AGY 原对话框输入并提交，不抢焦点</td>
+              </tr>
+              <tr>
+                <td><strong>坏会话救火接管</strong></td>
+                <td>支持坏图检测与 <code>takeover --new-session</code> 无损换绑</td>
+                <td>支持，且 <code>takeover</code> 可全自动新建替代 AGY 会话</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="mode-switcher" role="tablist" aria-label="上手模式切换">
+          <button type="button" class="mode-btn" role="tab" aria-selected="true" aria-controls="panel-no-ego" id="tab-no-ego">我是新手：免 Ego 2 分钟先跑通</button>
+          <button type="button" class="mode-btn" role="tab" aria-selected="false" aria-controls="panel-with-ego" id="tab-with-ego">我有 / 想装 Ego Lite：开启自动唤醒</button>
+        </div>
+
+        <div class="mode-panel" role="tabpanel" id="panel-no-ego" aria-labelledby="tab-no-ego">
+          <strong>免 Ego 最短链路：</strong>装好 Skill → 跑 <code>bridge.py doctor</code> 确认 <code>ready_without_ego: true</code> → 在 AGY 里直接说“用桥接配对 Codex 并加 <code>--wait</code> 派活”。GPT 在桌面窗口干完，AGY 会自动拿到最终回复正文；Codex 想主动联系 AGY 时会自动落入本机收件箱，随时可取。
+        </div>
+
+        <div class="mode-panel" role="tabpanel" id="panel-with-ego" aria-labelledby="tab-with-ego" hidden>
+          <strong>Ego Lite 满血链路：</strong>从 <a href="https://lite.ego.app/" target="_blank" rel="noopener noreferrer">https://lite.ego.app/</a> 安装 Ego Lite → 在里面打开一次 <code>https://antigravity.google.com</code> 登录 Google → 桥接器会自动使用隔离空间 <code>agy-codex:&lt;组&gt;:&lt;角色&gt;</code>，实现真正的“Codex 干完活直接唤醒空闲 AGY 对话框”，全程不碰你的日常标签页。
+        </div>
+
+        <h2 id="architecture">2. 原理一览：为什么不走无头 CLI 黑盒？</h2>
+        <p>普通 <code>codex exec</code> 每次都会起一个一次性黑盒进程，桌面端看不见轨迹、写偏了没法中途插队、每次还丢线程记忆。双端桥走的是两条<strong>原生前端直连链路</strong>：</p>
+
+        <div class="diagram-box">
+          <svg viewBox="0 0 720 270" role="img" aria-label="AGY 与 Codex 双端原生全前端连接架构图">
+            <rect x="8" y="8" width="704" height="254" rx="10" fill="none" stroke="var(--line)" stroke-width="1.5"/>
+            <!-- AGY Node -->
+            <rect x="30" y="54" width="186" height="144" rx="10" fill="var(--paper)" stroke="var(--accent)" stroke-width="2"/>
+            <text x="123" y="84" text-anchor="middle" font-size="14" font-weight="700" fill="var(--ink)">Antigravity (AGY)</text>
+            <text x="123" y="106" text-anchor="middle" font-size="11.5" fill="var(--muted)">真实桌面原会话</text>
+            <rect x="46" y="124" width="154" height="58" rx="6" fill="var(--soft)"/>
+            <text x="123" y="146" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent)">本地只读 SQLite 预检</text>
+            <text x="123" y="164" text-anchor="middle" font-size="10.5" fill="var(--muted)">防归档 · 防坏图 · 目录校验</text>
+
+            <!-- Codex Node -->
+            <rect x="504" y="54" width="186" height="144" rx="10" fill="var(--paper)" stroke="var(--accent)" stroke-width="2"/>
+            <text x="597" y="84" text-anchor="middle" font-size="14" font-weight="700" fill="var(--ink)">Codex Desktop (GPT)</text>
+            <text x="597" y="106" text-anchor="middle" font-size="11.5" fill="var(--muted)">可见窗口原线程</text>
+            <rect x="520" y="124" width="154" height="58" rx="6" fill="var(--soft)"/>
+            <text x="597" y="146" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent)">app-server-control.sock</text>
+            <text x="597" y="164" text-anchor="middle" font-size="10.5" fill="var(--muted)">steer 插队 / start / resume</text>
+
+            <!-- Top Arrow: AGY -> Codex (Unix Socket) -->
+            <path d="M 218 88 L 494 88" fill="none" stroke="var(--accent)" stroke-width="2.2"/>
+            <polygon points="494,83 504,88 494,93" fill="var(--accent)"/>
+            <rect x="248" y="66" width="224" height="20" rx="4" fill="var(--paper)"/>
+            <text x="360" y="80" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent)">1. 派活：Unix Socket WS直投（免Ego）</text>
+
+            <!-- Middle Arrow: Codex -> AGY (wait / inbox) -->
+            <path d="M 502 134 L 226 134" fill="none" stroke="var(--ink)" stroke-width="1.8" stroke-dasharray="5 3"/>
+            <polygon points="226,129 216,134 226,139" fill="var(--ink)"/>
+            <rect x="244" y="114" width="232" height="20" rx="4" fill="var(--paper)"/>
+            <text x="360" y="128" text-anchor="middle" font-size="11" font-weight="600" fill="var(--ink)">2A. 默认回传：--wait 原生读取 + 收件箱</text>
+
+            <!-- Bottom Arrow: Codex -> AGY (Optional Ego) -->
+            <path d="M 502 182 L 226 182" fill="none" stroke="var(--warn)" stroke-width="1.8"/>
+            <polygon points="226,177 216,182 226,187" fill="var(--warn)"/>
+            <rect x="238" y="162" width="244" height="20" rx="4" fill="var(--warn-bg)"/>
+            <text x="360" y="176" text-anchor="middle" font-size="11" font-weight="600" fill="var(--warn)">2B. 可选 Ego Lite：隔空冷唤醒空闲 AGY</text>
+
+            <!-- Bottom Bar -->
+            <text x="360" y="238" text-anchor="middle" font-size="11" fill="var(--muted)">共享状态：~/.local/share/agy-codex-bridge/groups.json · 12 跳防乒乓上限 · 可选 Codex 防跨组 Hook</text>
+          </svg>
+          <p class="diagram-caption">图：全本地双端通信链路。虚线（2A）零额外依赖默认可用，橙线（2B）在安装 Ego Lite 后自动激活。</p>
+        </div>
+
+        <h2 id="ego-lite">3. 顺手安利：配个 Ego Lite 浏览器有多爽？</h2>
+        <div class="ego-spot">
+          <p><strong>先把话说在前面：</strong>不装 Ego 也完全能用本桥！但如果你想体验“Codex 干完活直接弹进空闲 AGY 对话框继续聊”，强烈建议顺手装个 <strong>Ego Lite</strong>。</p>
+          <ul>
+            <li><strong>专为人和 AI 共用打造：</strong>它就是一个完整、轻快的 Chromium 浏览器，能直接继承你登录好的网页账号，不用反复让 AI 找登录态。</li>
+            <li><strong>TaskSpace 后台隔离，绝不抢焦点：</strong>Agent 操作网页会放进独立隔离的后台 TaskSpace（本桥固定用 <code>agy-codex:&lt;组名&gt;:&lt;角色&gt;</code>），永远不碰你正在看视频/查资料的普通标签页，也不会突然切走焦点。</li>
+            <li><strong>除了唤醒 AGY，平时也超顺手：</strong>装完以后，让 AI 帮你读在线文档、查后台报错、跑前端响应式截图验收，比传统无头浏览器稳得多。</li>
+          </ul>
+          <div class="ego-actions">
+            <a class="btn-primary" href="https://lite.ego.app/" target="_blank" rel="noopener noreferrer">前往 Ego Lite 官网下载 (https://lite.ego.app/)</a>
+            <span style="font-size:0.88rem; color:var(--muted);">装好后在 Ego 里打开一次 <code>https://antigravity.google.com</code> 登录即可</span>
+          </div>
+        </div>
+
+        <h2 id="setup">4. 五步快速上手</h2>
+
+        <h3>第 1 步：把 Skill 放进全局目录</h3>
+        <p>把解压得到的 <code>agy-codex-bridge</code> 文件夹复制到 AGY（以及推荐顺手放到 Codex）的 Skill 目录：</p>
+        <div class="code-block">
+          <div class="code-head">
+            <span>macOS 终端安装命令</span>
+            <button type="button" class="copy-btn" data-copy-target="code-install">复制</button>
+          </div>
+          <pre id="code-install"><code># 1. 放进 Antigravity (AGY) 的全局 Skill 目录
+mkdir -p ~/.gemini/config/skills
+cp -R /你的下载路径/agy-codex-bridge ~/.gemini/config/skills/agy-codex-bridge
+
+# 2. （推荐）同时放进 Codex 的全局 Skill 目录，让 GPT 也熟知回传命令
+mkdir -p ~/.codex/skills
+cp -R /你的下载路径/agy-codex-bridge ~/.codex/skills/agy-codex-bridge</code></pre>
+        </div>
+
+        <h3>第 2 步：运行只读体检 <code>doctor</code></h3>
+        <div class="code-block">
+          <div class="code-head">
+            <span>只读环境体检</span>
+            <button type="button" class="copy-btn" data-copy-target="code-doctor">复制</button>
+          </div>
+          <pre id="code-doctor"><code>/usr/bin/python3 -B ~/.gemini/config/skills/agy-codex-bridge/scripts/bridge.py doctor</code></pre>
+        </div>
+        <p>只要看到 <code>"ready_without_ego": true</code> 就代表可以开干！如果装了 Ego Lite，还会看到 <code>"ready_with_ego_wakeup": true</code>。</p>
+
+        <h3>第 3 步：直接用自然语言开派！</h3>
+        <p>不用自己背命令行参数——在项目对应的 AGY 对话框里，直接像跟同事说话一样指派即可（见下一节现成话术）。</p>
+
+        <h3>第 4 步：（可选）安装 Codex 防跨组 Hook</h3>
+        <p>如果你经常同时开好几个项目，建议装上 Hook 保护（修改前会自动备份原 <code>~/.codex/hooks.json</code>，随时可一键卸载）：</p>
+        <div class="code-block">
+          <div class="code-head">
+            <span>安装 / 卸载 Codex Hook</span>
+            <button type="button" class="copy-btn" data-copy-target="code-hook">复制</button>
+          </div>
+          <pre id="code-hook"><code># 安装防跨组与自动上下文注入 Hook（安装后在 Codex Desktop 点一次信任）
+/usr/bin/python3 -B ~/.gemini/config/skills/agy-codex-bridge/scripts/install_codex_hook.py --install
+
+# 随时干净卸载
+/usr/bin/python3 -B ~/.gemini/config/skills/agy-codex-bridge/scripts/install_codex_hook.py --uninstall</code></pre>
+        </div>
+
+        <h3>第 5 步：权限边界说明</h3>
+        <div class="callout callout-warn">
+          <div class="callout-title">默认安全：不强行开满权限</div>
+          <p style="margin:0;">配对脚本默认完全尊重你在 Codex Desktop 里设置的默认沙箱和审批策略。只有当你在完全信任的本机实验目录里、且明确希望 GPT 一路免确认跑测试时，才在 <code>pair</code> 时显式追加 <code>--codex-full-access</code>。</p>
+        </div>
+
+        <h2 id="prompts">5. 群友可直接复制的实战话术</h2>
+        <p>装好 Skill 以后，在 AGY 或 Codex 对话框里直接复制下面任意一句就能开跑：</p>
+
+        <div class="prompt-list">
+          <div class="prompt-item">
+            <div class="prompt-item-head">
+              <span>场景一：初次配对并让 GPT 写功能 + 等它干完拿回结果</span>
+              <button type="button" class="copy-btn" data-copy-target="prompt-1">复制话术</button>
+            </div>
+            <p class="prompt-text" id="prompt-1">帮我用 agy-codex-bridge 把当前项目和 Codex 桌面端配对链接起来，然后给 Codex 派活：实现用户导出 CSV 接口并补齐单元测试。派活时加上 --wait，等 GPT 跑完把修改文件和测试结论拿回来汇报给我。</p>
+          </div>
+
+          <div class="prompt-item">
+            <div class="prompt-item-head">
+              <span>场景二：让 GPT 做独立 Code Review（不改文件、只找刺）</span>
+              <button type="button" class="copy-btn" data-copy-target="prompt-2">复制话术</button>
+            </div>
+            <p class="prompt-text" id="prompt-2">通过 agy-codex-bridge 把刚才修改的文件路径发给已绑定的 Codex 线程，请 GPT 站在独立审核视角重点检查并发安全与边界报错，不要修改代码，把 Review 意见通过桥接拿回来。</p>
+          </div>
+
+          <div class="prompt-item">
+            <div class="prompt-item-head">
+              <span>场景三：在 Codex 窗口反向派活给 AGY</span>
+              <button type="button" class="copy-btn" data-copy-target="prompt-3">复制话术</button>
+            </div>
+            <p class="prompt-text" id="prompt-3">用 agy-codex-bridge 给同组绑定的 AGY 发一条任务：后端接口已经调试完毕、字段结构如下，请 AGY 接着完成前端页面联调与样式验收。</p>
+          </div>
+        </div>
+
+        <h2 id="troubleshooting">6. 常见问题与救火对照表</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>现象 / 报错</th>
+                <th>常见原因</th>
+                <th>怎么处理</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>Codex Desktop app-server socket not found</code></td>
+                <td>Codex Desktop 尚未启动，或当前用户从未打开过 Codex 窗口</td>
+                <td>打开 Codex Desktop（或 ChatGPT 客户端的 Codex 窗口）后重跑 <code>doctor</code></td>
+              </tr>
+              <tr>
+                <td><code>poisoned=True</code> / <code>corrupted_media_files</code></td>
+                <td>旧 AGY 会话里混入了截断或损坏的缓存图片，继续用易触发 <code>HTTP 400 INVALID_MEDIA</code></td>
+                <td>在项目里新开一个 AGY 对话，运行 <code>bridge.py takeover --role agy --new-session &lt;新ID&gt; --notify</code>，只读 <code>transcript.jsonl</code> 接续</td>
+              </tr>
+              <tr>
+                <td><code>ReceiptUnknown</code></td>
+                <td>发往 Codex 的本地 Socket 在回执返回前意外断开</td>
+                <td><strong>不要盲目重发！</strong>先看一眼 Codex 窗口，或跑 <code>bridge.py codex last auto</code> 确认是否已开始执行</td>
+              </tr>
+              <tr>
+                <td><code>REMOTE_CONTROL_LOGIN_REQUIRED</code></td>
+                <td>可选 Ego 模式里 Google 登录态过期</td>
+                <td>在 Ego Lite 里重新登录 <code>antigravity.google.com</code>，或加 <code>--agy-transport inbox</code> 先落本地收件箱</td>
+              </tr>
+              <tr>
+                <td>如何收尾清理旧项目组</td>
+                <td>项目已完结，想清理测试组和可选 Ego 空间</td>
+                <td>运行 <code>bridge.py spaces cleanup &lt;group_id&gt;</code> 与 <code>bridge.py group bind &lt;group_id&gt; --status archived</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="cli-ref">7. 完整 CLI 命令速查（按需展开）</h2>
+        <details id="details-cli">
+          <summary>展开查看 bridge.py 全部常用子命令与参数示例</summary>
+          <div class="code-block" style="margin-top:12px;">
+            <div class="code-head">
+              <span>常用 CLI 速查（&lt;BRIDGE&gt; = ~/.gemini/config/skills/agy-codex-bridge/scripts/bridge.py）</span>
+              <button type="button" class="copy-btn" data-copy-target="code-cli-all">复制</button>
+            </div>
+            <pre id="code-cli-all"><code># 1. 环境只读体检
+/usr/bin/python3 -B &lt;BRIDGE&gt; doctor
+
+# 2. 一键配对（可选 --reuse-existing 复用现有 Codex 线程 / --codex-full-access）
+/usr/bin/python3 -B &lt;BRIDGE&gt; pair --project /abs/path/to/project --agy-conversation &lt;AGY_ID&gt;
+
+# 3. AGY -&gt; Codex 派活并阻塞等结论（免 Ego 闭环）
+/usr/bin/python3 -B &lt;BRIDGE&gt; send auto --from agy --to codex --hop 1 --wait --timeout 600 --message "检查 auth.py"
+
+# 4. AGY -&gt; Codex 纯单向指令（不要求对方回调）
+/usr/bin/python3 -B &lt;BRIDGE&gt; send auto --from agy --to codex --hop 1 --one-way --message "更新版本号"
+
+# 5. Codex -&gt; AGY 发活或回传（auto 自动选 Ego 唤醒或本地收件箱）
+/usr/bin/python3 -B &lt;BRIDGE&gt; send auto --from codex --to agy --hop 1 --message-file /tmp/reply.md
+
+# 6. 在 AGY 侧拉取本地收件箱消息并标为已读
+/usr/bin/python3 -B &lt;BRIDGE&gt; inbox auto --for-role agy --unread --mark-read
+
+# 7. 直接读取绑定 Codex 线程最后一轮回复
+/usr/bin/python3 -B &lt;BRIDGE&gt; codex last auto
+
+# 8. 列出协作组 / 双端健康体检 / 接管坏掉的会话
+/usr/bin/python3 -B &lt;BRIDGE&gt; group list
+/usr/bin/python3 -B &lt;BRIDGE&gt; check auto
+/usr/bin/python3 -B &lt;BRIDGE&gt; takeover --role agy --new-session &lt;新AGY_ID&gt; --notify</code></pre>
+          </div>
+        </details>
+
+        <footer class="luzai-footer">
+          <p class="luzai-note">本桥接工具 100% 本地运行 · 零第三方 Python 依赖 · 离线单文件教程可自由转发</p>
+          <button type="button" class="deer-stamp-btn" id="luzai-stamp" aria-describedby="luzai-easter-egg">
+            <svg width="46" height="46" viewBox="0 0 64 64" aria-hidden="true">
+              <circle cx="32" cy="34" r="24" fill="#fffaf2" stroke="#dfbfa0" stroke-width="2"/>
+              <!-- Antlers -->
+              <path d="M22 18 C19 12, 16 10, 14 7 M18 13 L13 13 M20 15 L23 11" fill="none" stroke="#8f5b3e" stroke-width="2.4" stroke-linecap="round"/>
+              <path d="M42 18 C45 12, 48 10, 50 7 M46 13 L51 13 M44 15 L41 11" fill="none" stroke="#8f5b3e" stroke-width="2.4" stroke-linecap="round"/>
+              <!-- Ears -->
+              <ellipse cx="17" cy="24" rx="6" ry="3.5" transform="rotate(-24 17 24)" fill="#f2d5b8" stroke="#8f5b3e" stroke-width="1.8"/>
+              <ellipse cx="47" cy="24" rx="6" ry="3.5" transform="rotate(24 47 24)" fill="#f2d5b8" stroke="#8f5b3e" stroke-width="1.8"/>
+              <!-- Face -->
+              <circle cx="32" cy="34" r="14" fill="#fae5cf" stroke="#8f5b3e" stroke-width="2"/>
+              <!-- Eyes -->
+              <circle cx="26.5" cy="33" r="2" fill="#4f3122"/>
+              <circle cx="37.5" cy="33" r="2" fill="#4f3122"/>
+              <circle cx="27.2" cy="32.2" r="0.6" fill="#ffffff"/>
+              <circle cx="38.2" cy="32.2" r="0.6" fill="#ffffff"/>
+              <!-- Blush -->
+              <ellipse cx="22.5" cy="37" rx="2.6" ry="1.5" fill="#f2a7a0"/>
+              <ellipse cx="41.5" cy="37" rx="2.6" ry="1.5" fill="#f2a7a0"/>
+              <!-- Nose & smile -->
+              <ellipse cx="32" cy="36.5" rx="1.6" ry="1.1" fill="#7a4b32"/>
+              <path d="M29.8 39.2 Q32 41.2 34.2 39.2" fill="none" stroke="#7a4b32" stroke-width="1.6" stroke-linecap="round"/>
+              <!-- Cute ribbon collar -->
+              <path d="M24 47 Q32 50 40 47" fill="none" stroke="#c85c5c" stroke-width="2.4" stroke-linecap="round"/>
+              <circle cx="32" cy="49.5" r="2.2" fill="#f2c464" stroke="#8f5b3e" stroke-width="1.2"/>
+            </svg>
+            <span class="deer-stamp-text">
+              <span class="deer-stamp-title">鹿崽手作 · AGY⇄Codex 双端桥小作坊</span>
+              <span class="deer-stamp-sub">戳一下小鹿印章，领取软萌小彩蛋 ♡</span>
+            </span>
+          </button>
+          <div class="deer-bubble" id="luzai-easter-egg" aria-live="polite" hidden></div>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      // 1. Expand parent <details> when hash targets an anchor inside it
+      function openTargetDetails(hash) {
+        if (!hash || hash.length < 2) return;
+        let id = '';
+        try {
+          id = decodeURIComponent(hash.slice(1));
+        } catch {
+          return;
+        }
+        const target = document.getElementById(id);
+        if (!target) return;
+        let el = target;
+        while (el) {
+          if (el.tagName === 'DETAILS') el.open = true;
+          el = el.parentElement;
+        }
+      }
+      window.addEventListener('hashchange', () => openTargetDetails(location.hash));
+      document.addEventListener('click', (e) => {
+        const a = e.target.closest('a[href^="#"]');
+        if (a) openTargetDetails(a.getAttribute('href'));
+      });
+      openTargetDetails(location.hash);
+
+      // 2. Ensure print/PDF expands all <details>
+      window.addEventListener('beforeprint', () => {
+        document.querySelectorAll('details').forEach((d) => {
+          d.open = true;
+        });
+      });
+
+      // 3. Mode switcher tabs
+      const tabs = Array.from(document.querySelectorAll('.mode-btn[role="tab"]'));
+      tabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          tabs.forEach((t) => {
+            const active = t === tab;
+            t.setAttribute('aria-selected', active ? 'true' : 'false');
+            const panelId = t.getAttribute('aria-controls');
+            const panel = panelId ? document.getElementById(panelId) : null;
+            if (panel) panel.hidden = !active;
+          });
+        });
+      });
+
+      // 4. Copy buttons
+      document.querySelectorAll('.copy-btn[data-copy-target]').forEach((btn) => {
+        const originalLabel = btn.textContent;
+        btn.addEventListener('click', async () => {
+          const targetId = btn.getAttribute('data-copy-target');
+          const el = targetId ? document.getElementById(targetId) : null;
+          if (!el) return;
+          const text = el.innerText.trim();
+          let ok = false;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            try {
+              await navigator.clipboard.writeText(text);
+              ok = true;
+            } catch {
+              ok = false;
+            }
+          }
+          if (!ok) {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try {
+              ok = document.execCommand('copy');
+            } catch {
+              ok = false;
+            }
+            document.body.removeChild(ta);
+          }
+          if (ok) {
+            btn.dataset.copied = 'true';
+            btn.textContent = '已复制';
+            setTimeout(() => {
+              btn.dataset.copied = 'false';
+              btn.textContent = originalLabel;
+            }, 1600);
+          }
+        });
+      });
+
+      // 5. Cute Luzai watermark easter egg
+      const stampBtn = document.getElementById('luzai-stamp');
+      const bubble = document.getElementById('luzai-easter-egg');
+      if (stampBtn && bubble) {
+        const whispers = [
+          '软萌鹿崽悄悄冒头：今天也要让 AGY 和 GPT 乖乖一起干活呀，写完代码记得喝口水～',
+          '耳朵轻轻抖了抖：不管有没有装 Ego，小鹿都会把两边的消息稳稳递到，绝不让代码跑丢哒！',
+          '叮咚～集齐三下轻戳！解锁隐藏「小鹿角闪亮徽章」——祝群友们 Bug 清零、一次过审～'
+        ];
+        let clicks = 0;
+        stampBtn.addEventListener('click', () => {
+          clicks += 1;
+          const idx = (clicks - 1) % whispers.length;
+          bubble.hidden = false;
+          bubble.textContent = whispers[idx];
+          if (clicks >= 3) {
+            const badge = document.createElement('span');
+            badge.className = 'deer-badge';
+            badge.textContent = '小鹿角徽章 ×' + clicks;
+            bubble.appendChild(badge);
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
