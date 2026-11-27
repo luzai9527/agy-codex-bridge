@@ -1,0 +1,34 @@
+{
+  "name": "tri-bridge-bootstrap",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "main": "host.mjs",
+  "files": [
+    "host.mjs",
+    "client.js",
+    "cordis.patch.yml"
+  ],
+  "exports": {
+    ".": "./host.mjs",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=24",
+    "dsh": ">=0.2.2-rc.3 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    }
+  },
+  "scripts": {
+    "test": "node --test test_dsh_plugin.mjs"
+  }
+}

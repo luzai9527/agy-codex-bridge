@@ -25,6 +25,7 @@ import agy_transport  # noqa: E402
 import bridge  # noqa: E402
 import codex_bridge_hook  # noqa: E402
 import codex_transport  # noqa: E402
+import dsh_transport  # noqa: E402
 import install_codex_hook  # noqa: E402
 import registry  # noqa: E402
 
@@ -539,6 +540,210 @@ class BridgeTestSuite(unittest.TestCase):
                 inb = json.loads(buf.getvalue())
                 self.assertEqual(inb["count"], 1)
                 self.assertEqual(inb["messages"][0]["body"], "Codex reply via inbox")
+        finally:
+            srv.close()
+
+    def test_dsh_collision_and_lookup(self) -> None:
+        registry.init_group("g-a", self.project, home=self.home)
+        registry.update_group("g-a", dsh_session_id="dsh-sess-1", dsh_workspace_id="ws-1", home=self.home)
+        found = registry.find_group_by_dsh_session("dsh-sess-1", home=self.home)
+        self.assertIsNotNone(found)
+        self.assertEqual(found["group_id"], "g-a")
+
+        registry.init_group("g-b", self.project, home=self.home)
+        with self.assertRaises(ValueError):
+            registry.update_group("g-b", dsh_session_id="dsh-sess-1", home=self.home)
+
+    def test_bootstrap_dsh_codex_without_ego_and_roundtrip(self) -> None:
+        tid = "66666666-6666-4666-8666-666666666666"
+        _make_fake_codex_db(self.codex_home, tid, self.project)
+        dsh_home = self.root / "dsh_home"
+        dsh_home.mkdir()
+        srv = _FakeSharedAppServer(
+            self.codex_home / "app-server-control" / "app-server-control.sock",
+            tid,
+            self.project,
+            initial_status="idle",
+        )
+        try:
+            with mock.patch.object(agy_transport, "resolve_ego_bin", return_value=None), mock.patch.object(
+                bridge, "resolve_ego_bin", return_value=None
+            ):
+                # bootstrap --dry-run (without AGY DB or Ego)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bridge.main(
+                        [
+                            "--home",
+                            str(self.home),
+                            "--codex-home",
+                            str(self.codex_home),
+                            "--agy-home",
+                            str(self.agy_home),
+                            "--dsh-home",
+                            str(dsh_home),
+                            "bootstrap",
+                            "--project",
+                            str(self.project),
+                            "--dsh-session",
+                            "dsh-root-1",
+                            "--group-id",
+                            "dsh-demo",
+                            "--dry-run",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                dry = json.loads(buf.getvalue())
+                self.assertTrue(dry["dry_run"])
+                self.assertEqual(dry["agy_plan"]["action"], "skipped_no_ego")
+
+                # Real bootstrap: binds DSH + Codex cleanly, gracefully skips AGY when absent
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bridge.main(
+                        [
+                            "--home",
+                            str(self.home),
+                            "--codex-home",
+                            str(self.codex_home),
+                            "--agy-home",
+                            str(self.agy_home),
+                            "--dsh-home",
+                            str(dsh_home),
+                            "bootstrap",
+                            "--project",
+                            str(self.project),
+                            "--dsh-session",
+                            "dsh-root-1",
+                            "--dsh-workspace",
+                            "ws-dsh",
+                            "--group-id",
+                            "dsh-demo",
+                            "--skip-codex-app-register",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                boot = json.loads(buf.getvalue())
+                self.assertTrue(boot["ok"])
+                self.assertEqual(boot["dsh"]["session_id"], "dsh-root-1")
+                self.assertEqual(boot["codex"]["thread_id"], tid)
+                self.assertTrue(boot["agy"]["skipped"])
+                self.assertEqual(boot["agy"]["reason"], "skipped_no_ego")
+
+                # send --from dsh --to codex --wait
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bridge.main(
+                        [
+                            "--home",
+                            str(self.home),
+                            "--codex-home",
+                            str(self.codex_home),
+                            "--agy-home",
+                            str(self.agy_home),
+                            "--dsh-home",
+                            str(dsh_home),
+                            "send",
+                            "dsh-demo",
+                            "--from",
+                            "dsh",
+                            "--to",
+                            "codex",
+                            "--hop",
+                            "1",
+                            "--message",
+                            "Check build status",
+                            "--wait",
+                            "--timeout",
+                            "5",
+                            "--poll-interval",
+                            "0.2",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                sent = json.loads(buf.getvalue())
+                self.assertEqual(sent["wait_result"]["source"], "codex-turn-read")
+                self.assertEqual(sent["wait_result"]["reply_text"], "Done from fake Codex!")
+
+                # send --from codex --to dsh falls back to local-inbox when relay unavailable
+                with mock.patch.object(
+                    bridge,
+                    "deliver_to_dsh_native_host",
+                    side_effect=dsh_transport.RelayNotAvailableError("plugin not running"),
+                ):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = bridge.main(
+                            [
+                                "--home",
+                                str(self.home),
+                                "--codex-home",
+                                str(self.codex_home),
+                                "--agy-home",
+                                str(self.agy_home),
+                                "--dsh-home",
+                                str(dsh_home),
+                                "send",
+                                "dsh-demo",
+                                "--from",
+                                "codex",
+                                "--to",
+                                "dsh",
+                                "--hop",
+                                "2",
+                                "--message",
+                                "Reply back to DSH",
+                            ]
+                        )
+                    self.assertEqual(rc, 0)
+                    to_dsh = json.loads(buf.getvalue())
+                    self.assertEqual(to_dsh["transport"], "local-inbox")
+                    self.assertEqual(to_dsh["fallback_from"], "dsh-native-host")
+
+                # takeover --role dsh --dry-run and live rebind
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bridge.main(
+                        [
+                            "--home",
+                            str(self.home),
+                            "--dsh-home",
+                            str(dsh_home),
+                            "takeover",
+                            "--role",
+                            "dsh",
+                            "--group",
+                            "dsh-demo",
+                            "--new-session",
+                            "dsh-root-2",
+                            "--dry-run",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                dry_to = json.loads(buf.getvalue())
+                self.assertTrue(dry_to["dry_run"])
+                self.assertEqual(dry_to["to_session_id"], "dsh-root-2")
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bridge.main(
+                        [
+                            "--home",
+                            str(self.home),
+                            "--dsh-home",
+                            str(dsh_home),
+                            "takeover",
+                            "--role",
+                            "dsh",
+                            "--group",
+                            "dsh-demo",
+                            "--new-session",
+                            "dsh-root-2",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                live_to = json.loads(buf.getvalue())
+                self.assertEqual(live_to["group"]["dsh"]["session_id"], "dsh-root-2")
         finally:
             srv.close()
 

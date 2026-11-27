@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Registry, locking, dedupe, hop guard, inbox, and Ego space planning for AGY <-> Codex Bridge."""
+"""Registry, locking, dedupe, hop guard, inbox, and Ego space planning for Tri-Harness Bridge."""
 
 from __future__ import annotations
 
@@ -15,9 +15,10 @@ import socket
 import tempfile
 from typing import Any, Iterator
 
-ROLES = ("agy", "codex")
+ROLES = ("dsh", "agy", "codex")
 GROUP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 MANAGED_SPACE_PREFIX = "agy-codex:"
+DEFAULT_DSH_HOST_URL = "http://127.0.0.1:19387"
 DEFAULT_AGY_HOSTNAME = socket.gethostname() or "local"
 DEFAULT_MAX_AUTO_HOPS = 12
 MAX_ALLOWED_AUTO_HOPS = 40
@@ -70,6 +71,7 @@ def space_name_for(group_id: str, role: str) -> str:
 def default_ego_spaces(group_id: str) -> dict[str, dict[str, Any]]:
     validate_group_id(group_id)
     purposes = {
+        "dsh": "Optional DSH -> AGY / browser coordination space",
         "agy": "Optional AGY browser automation space",
         "codex": "Optional Codex -> AGY remote-control wakeup space",
     }
@@ -147,6 +149,7 @@ def init_group(
     project_path: str | Path,
     *,
     project_name: str | None = None,
+    dsh_host_url: str = DEFAULT_DSH_HOST_URL,
     agy_hostname: str = DEFAULT_AGY_HOSTNAME,
     max_auto_hops: int = DEFAULT_MAX_AUTO_HOPS,
     home: Path | None = None,
@@ -175,6 +178,11 @@ def init_group(
             "synced_title": None,
             "created_at": now,
             "updated_at": now,
+            "dsh": {
+                "host_url": dsh_host_url.rstrip("/"),
+                "workspace_id": None,
+                "session_id": None,
+            },
             "codex": {
                 "project_id": None,
                 "thread_id": None,
@@ -222,6 +230,9 @@ def list_groups(*, include_archived: bool = False, home: Path | None = None) -> 
 def update_group(
     group_id: str,
     *,
+    dsh_workspace_id: str | None = None,
+    dsh_session_id: str | None = None,
+    dsh_host_url: str | None = None,
     codex_project_id: str | None = None,
     codex_thread_id: str | None = None,
     codex_thread_title: str | None = None,
@@ -254,13 +265,24 @@ def update_group(
         if group_id not in store["groups"]:
             raise KeyError(f"Group {group_id!r} not found")
         rec = store["groups"][group_id]
+        rec.setdefault("dsh", {"host_url": DEFAULT_DSH_HOST_URL, "workspace_id": None, "session_id": None})
+        rec.setdefault("ego_spaces", default_ego_spaces(group_id))
+        if "dsh" not in rec["ego_spaces"]:
+            rec["ego_spaces"]["dsh"] = default_ego_spaces(group_id)["dsh"]
+
         next_status = status if status is not None else rec.get("status", "active")
         if next_status == "active" and not allow_rebind:
+            new_dsh = dsh_session_id if dsh_session_id is not None else (rec.get("dsh") or {}).get("session_id")
             new_codex = codex_thread_id if codex_thread_id is not None else (rec.get("codex") or {}).get("thread_id")
             new_agy = agy_conversation_id if agy_conversation_id is not None else (rec.get("agy") or {}).get("conversation_id")
             for other_id, other in store["groups"].items():
                 if other_id == group_id or other.get("status") != "active":
                     continue
+                if dsh_session_id and new_dsh and (other.get("dsh") or {}).get("session_id") == new_dsh:
+                    raise ValueError(
+                        f"Binding collision: dsh.session_id {new_dsh!r} is already owned by active group {other_id!r} "
+                        "(pass --allow-rebind only for intentional migration)"
+                    )
                 if codex_thread_id and new_codex and (other.get("codex") or {}).get("thread_id") == new_codex:
                     raise ValueError(
                         f"Binding collision: codex.thread_id {new_codex!r} is already owned by active group {other_id!r} "
@@ -271,6 +293,12 @@ def update_group(
                         f"Binding collision: agy.conversation_id {new_agy!r} is already owned by active group {other_id!r} "
                         "(pass --allow-rebind only for intentional migration)"
                     )
+        if dsh_workspace_id is not None:
+            rec["dsh"]["workspace_id"] = dsh_workspace_id or None
+        if dsh_session_id is not None:
+            rec["dsh"]["session_id"] = dsh_session_id or None
+        if dsh_host_url is not None:
+            rec["dsh"]["host_url"] = dsh_host_url.rstrip("/")
         if codex_project_id is not None:
             rec["codex"]["project_id"] = codex_project_id or None
         if codex_thread_id is not None:
@@ -481,11 +509,11 @@ def is_placeholder_title(title: str | None) -> bool:
     lowered = cleaned.lower()
     if lowered in _PLACEHOLDER_TITLE_EXACT:
         return True
-    if cleaned.endswith("· 双端联调") or cleaned.endswith("· AGY⇄Codex"):
+    if cleaned.endswith("· 三端联调") or cleaned.endswith("· 双端联调") or cleaned.endswith("· AGY⇄Codex"):
         return True
-    if lowered.startswith("agy-codex-bridge"):
+    if lowered.startswith("agy-codex-bridge") or lowered.startswith("tri-bridge"):
         return True
-    if "双端协作初始化" in cleaned or "建组确认" in cleaned:
+    if "三端协作初始化" in cleaned or "双端协作初始化" in cleaned or "建组确认" in cleaned:
         return True
     return False
 
@@ -554,7 +582,12 @@ def format_handoff_envelope(
         f"/usr/bin/python3 -B {bridge_script} send {group_id} "
         f"--from {to_peer} --to {from_peer} --hop {next_hop} --message-file /tmp/bridge-reply-{group_id}-{to_peer}.md"
     )
-    if from_peer == "agy":
+    if from_peer == "dsh":
+        frontend_hint = (
+            "本任务由 DSH Desktop 主控会话发起；执行下方回传命令后，桥接器会优先通过 DSH 本机原生直投端点"
+            "（`steer/followup`）毫秒级送达原会话（未装插件时自动安全写入本地收件箱）。\n"
+        )
+    elif from_peer == "agy":
         frontend_hint = (
             "本任务由 Antigravity (AGY) 发起；执行下方回传命令后，桥接器会自动把结论投递给 AGY"
             "（若本机已安装 Ego Lite 会直接弹窗唤醒 AGY 对话框；未装 Ego 时会写入本地收件箱并由 AGY `wait`/`inbox` 自动读取）。\n"
@@ -594,6 +627,18 @@ def derive_group_id(project_path: str | Path, session_hint: str | None = None) -
     return validate_group_id(candidate)
 
 
+def find_group_by_dsh_session(
+    dsh_session_id: str,
+    *,
+    include_archived: bool = False,
+    home: str | Path | None = None,
+) -> dict[str, Any] | None:
+    for rec in list_groups(include_archived=include_archived, home=home):
+        if (rec.get("dsh") or {}).get("session_id") == dsh_session_id:
+            return rec
+    return None
+
+
 def find_group_by_agy_conversation(
     agy_conversation_id: str,
     *,
@@ -618,7 +663,7 @@ def find_group_by_codex_thread(
     return None
 
 
-# --- Local file inbox (zero-dependency fallback & wait channel when Ego is absent) ---
+# --- Local file inbox (zero-dependency fallback & wait channel) ---
 
 
 def inbox_dir(group_id: str, *, home: Path | None = None) -> Path:

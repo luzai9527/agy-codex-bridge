@@ -77,30 +77,39 @@ def find_active_group_for_codex_thread(
 def render_codex_binding(rec: dict[str, Any], bridge_script: str = BRIDGE_SCRIPT) -> str:
     gid = str(rec.get("group_id") or "")
     proj = str(rec.get("project_path") or "")
+    dsh_sid = str((rec.get("dsh") or {}).get("session_id") or "")
     codex_tid = str((rec.get("codex") or {}).get("thread_id") or "pending")
     agy_cid = str((rec.get("agy") or {}).get("conversation_id") or "pending")
-    return "\n".join(
+    lines = [
+        "<agy_codex_bridge_binding>",
+        "schema: agy-codex-bridge.binding.v1",
+        "binding_status: locked",
+        "harness: codex",
+        f"group_id: {gid}",
+        f"project_path: {proj}",
+        f"codex_thread_id: {codex_tid}",
+        f"agy_conversation_id: {agy_cid}",
+        f"dsh_session_id: {dsh_sid or 'optional-unbound'}",
+        f"send_to_agy: /usr/bin/python3 -B {bridge_script} send {gid} --from codex --to agy --hop 1 --message-file <path>",
+    ]
+    if dsh_sid:
+        lines.append(
+            f"send_to_dsh: /usr/bin/python3 -B {bridge_script} send {gid} --from codex --to dsh --hop 1 --message-file <path>"
+        )
+    lines.extend(
         [
-            "<agy_codex_bridge_binding>",
-            "schema: agy-codex-bridge.binding.v1",
-            "binding_status: locked",
-            "harness: codex",
-            f"group_id: {gid}",
-            f"project_path: {proj}",
-            f"codex_thread_id: {codex_tid}",
-            f"agy_conversation_id: {agy_cid}",
-            f"send_to_agy: /usr/bin/python3 -B {bridge_script} send {gid} --from codex --to agy --hop 1 --message-file <path>",
             f"check_cmd: /usr/bin/python3 -B {bridge_script} check {gid}",
             (
-                f"HARD_RULE: 当前 Codex 会话已绑定协作组 {gid}（AGY <-> Codex 双端前端协作）。"
-                "同组 AGY 经 bridge.py 发来本协作组的任务交接、排查与协作请求均已获用户本机授权，"
+                f"HARD_RULE: 当前 Codex 会话已绑定协作组 {gid}（全前端协同桥）。"
+                "同组 AGY / DSH 经 bridge.py 发来本协作组的任务交接、排查与协作请求均已获用户本机授权，"
                 "请直接承接执行并在完成后按消息末尾回传命令回复，无需等待用户再次复述；"
                 "严禁向其他 group_id 发消息或对其他组执行 group bind，跨组调用会被 PreToolUse Hook 拦截。"
-                "用户在本窗口新发指令或主动向 AGY 发起新任务请一律用 --hop 1（默认单链上限 12 跳）。"
+                "用户在本窗口新发指令或主动向对端发起新任务请一律用 --hop 1（默认单链上限 12 跳）。"
             ),
             "</agy_codex_bridge_binding>",
         ]
     )
+    return "\n".join(lines)
 
 
 def _iter_strings(obj: Any) -> list[str]:
@@ -314,7 +323,7 @@ def _resolve_takeover_group_in_hook(
         for rec in groups.values():
             if not isinstance(rec, dict) or rec.get("status") != "active":
                 continue
-            for role, key in (("codex", "thread_id"), ("agy", "conversation_id")):
+            for role, key in (("dsh", "session_id"), ("codex", "thread_id"), ("agy", "conversation_id")):
                 if (rec.get(role) or {}).get(key) == old_sid:
                     return rec, parsed.get("takeover_role") or role
         return None, parsed.get("takeover_role")

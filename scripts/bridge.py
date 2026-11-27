@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified CLI for AGY <-> Codex Desktop Frontend Bridge."""
+"""Unified CLI for AGY <-> Codex <-> DSH Desktop Frontend Bridge."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -22,6 +24,7 @@ from agy_transport import (
     list_managed_ego_spaces,
     read_agy_instance_id,
     resolve_ego_bin,
+    send_via_ego_dsh_frontend,
     send_via_ego_remote_control,
     update_agy_conversation_title_via_ls_env,
 )
@@ -35,9 +38,16 @@ from codex_transport import (
     set_codex_thread_title,
     steer_codex_thread,
 )
+from dsh_transport import (
+    DEFAULT_DSH_LOGIN_BRIDGE_PATH,
+    RelayNotAvailableError,
+    check_dsh_native_host_health,
+    deliver_to_dsh_native_host,
+)
 from install_codex_hook import inspect_codex_hooks
 from registry import (
     DEFAULT_AGY_HOSTNAME,
+    DEFAULT_DSH_HOST_URL,
     DEFAULT_MAX_AUTO_HOPS,
     ROLES,
     append_inbox_message,
@@ -46,6 +56,7 @@ from registry import (
     derive_group_id,
     find_group_by_agy_conversation,
     find_group_by_codex_thread,
+    find_group_by_dsh_session,
     format_handoff_envelope,
     get_group,
     init_group,
@@ -56,6 +67,8 @@ from registry import (
     update_group,
     utc_now_iso,
 )
+
+DEFAULT_DSH_HOME = Path.home() / ".dsh"
 
 
 def _emit(payload: dict[str, Any], *, code: int = 0) -> int:
@@ -77,6 +90,8 @@ def _compact_group_view(rec: dict[str, Any], *, dedupe_tail: int | None = 0) -> 
 
 
 def _session_id_for_role(rec: dict[str, Any], role: str) -> str | None:
+    if role == "dsh":
+        return (rec.get("dsh") or {}).get("session_id")
     if role == "codex":
         return (rec.get("codex") or {}).get("thread_id")
     if role == "agy":
@@ -102,13 +117,67 @@ def _active_bound_session_ids(
     return tuple(ids)
 
 
+def _dsh_login_bridge_path(dsh_home: str | Path) -> Path:
+    dsh_path = Path(dsh_home).expanduser()
+    if dsh_path != DEFAULT_DSH_HOME:
+        return dsh_path / ".private" / "web-login.json"
+    env = os.environ.get("DSH_LOGIN_BRIDGE_PATH", "").strip()
+    if env:
+        return Path(env).expanduser()
+    return DEFAULT_DSH_LOGIN_BRIDGE_PATH
+
+
+def _resolve_dsh_session_lineage(session_id: str, dsh_home: str | Path | None = None) -> list[str]:
+    """Return [session_id, parent_session_id, ...] by reading local DSH session headers when zstd exists."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return []
+    lineage = [sid]
+    sessions_root = Path(dsh_home or DEFAULT_DSH_HOME).expanduser() / "sessions"
+    if not sessions_root.is_dir() or not shutil.which("zstd"):
+        return lineage
+    seen = {sid}
+    current = sid
+    for _ in range(8):
+        matches = list(sessions_root.glob(f"*/{current}/session.v4.jsonl.zstd"))
+        if not matches:
+            break
+        try:
+            proc = subprocess.run(
+                ["zstd", "-dc", str(matches[0])],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            first_line = (proc.stdout or "").splitlines()[0] if proc.stdout else ""
+            header = json.loads(first_line) if first_line else {}
+        except Exception:
+            break
+        parent = str(header.get("parentSession") or "").strip()
+        if not parent or parent in seen:
+            break
+        seen.add(parent)
+        lineage.append(parent)
+        current = parent
+    return lineage
+
+
 def _resolve_cli_group_id(
     raw_group_id: str,
     *,
+    for_dsh_session: str | None = None,
+    dsh_home: str | Path | None = None,
     home: str | Path | None = None,
 ) -> str:
     if raw_group_id != "auto":
         return raw_group_id
+    dsh_sid = (for_dsh_session or os.environ.get("DSH_SESSION_ID") or "").strip()
+    if dsh_sid:
+        for candidate_sid in _resolve_dsh_session_lineage(dsh_sid, dsh_home=dsh_home):
+            found = find_group_by_dsh_session(candidate_sid, home=home)
+            if found:
+                return found["group_id"]
     codex_tid = (os.environ.get("CODEX_THREAD_ID") or "").strip()
     if codex_tid:
         found = find_group_by_codex_thread(codex_tid, home=home)
@@ -123,26 +192,35 @@ def _resolve_cli_group_id(
     if len(matches) == 1:
         return matches[0]["group_id"]
     if not matches:
-        raise KeyError(f"No active bridge group found for cwd {cwd!r}; run `bridge.py pair` first")
+        raise KeyError(f"No active bridge group found for cwd {cwd!r}; run `bridge.py pair` or `bootstrap` first")
     raise ValueError(
         f"Multiple active bridge groups found for {cwd!r}: {[m['group_id'] for m in matches]}; pass group_id explicitly"
     )
 
 
-def _next_commands(group_id: str) -> dict[str, str]:
+def _next_commands(group_id: str, *, has_dsh: bool = False) -> dict[str, str]:
     script = BRIDGE_SCRIPT
-    return {
+    cmds = {
         "send_to_codex": f"/usr/bin/python3 -B {script} send {group_id} --from agy --to codex --hop 1 --message-file <path>",
         "send_to_codex_and_wait": f"/usr/bin/python3 -B {script} send {group_id} --from agy --to codex --hop 1 --wait --message-file <path>",
         "send_to_agy": f"/usr/bin/python3 -B {script} send {group_id} --from codex --to agy --hop 1 --message-file <path>",
         "read_agy_inbox": f"/usr/bin/python3 -B {script} inbox {group_id} --for-role agy --unread --mark-read",
         "check": f"/usr/bin/python3 -B {script} check {group_id}",
     }
+    if has_dsh:
+        cmds["dsh_to_codex_and_wait"] = (
+            f"/usr/bin/python3 -B {script} send {group_id} --from dsh --to codex --hop 1 --wait --message-file <path>"
+        )
+        cmds["send_to_dsh"] = (
+            f"/usr/bin/python3 -B {script} send {group_id} --from codex --to dsh --hop 1 --message-file <path>"
+        )
+    return cmds
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     codex_home = Path(args.codex_home)
     agy_home = Path(args.agy_home)
+    dsh_home = Path(args.dsh_home)
 
     py_ok = sys.version_info >= (3, 9)
 
@@ -191,9 +269,36 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "Ego Lite ready: automatic remote-control wakeup of idle AGY chats is available."
             if ego_path
             else "Ego Lite not installed (optional). Default zero-Ego mode (wait + local inbox) is ready! "
-            "Install Ego Lite from https://lite.ego.app/ if you also want Codex to wake idle AGY windows automatically."
+            "Install Ego Lite from https://lite.ego.app/ if you also want Codex/DSH to wake idle AGY windows automatically."
         ),
     }
+
+    dsh_workspace_json = dsh_home / "storages" / "workspace.json"
+    dsh_login_bridge = _dsh_login_bridge_path(dsh_home)
+    dsh_info: dict[str, Any] = {
+        "optional": True,
+        "dsh_home": str(dsh_home),
+        "host_url": args.dsh_host_url,
+        "workspace_store_present": dsh_workspace_json.exists(),
+        "login_bridge_present": dsh_login_bridge.exists(),
+        "relay_ok": False,
+    }
+    if dsh_login_bridge.exists():
+        try:
+            relay_health = check_dsh_native_host_health(
+                host_url=args.dsh_host_url,
+                login_bridge_path=dsh_login_bridge,
+                timeout=2.5,
+            )
+            dsh_info["relay_ok"] = bool(relay_health.get("ok", True))
+            dsh_info["relay_health"] = relay_health
+        except Exception as exc:
+            dsh_info["relay_note"] = str(exc)
+    else:
+        dsh_info["relay_note"] = (
+            "DSH Desktop not detected or plugin not installed (optional). "
+            "Install dsh-plugin if you want DSH -> Codex/AGY native relay."
+        )
 
     try:
         hook_info = inspect_codex_hooks(codex_home=codex_home)
@@ -203,12 +308,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     active_groups = len(list_groups(include_archived=False, home=args.home))
     ready_without_ego = bool(py_ok and codex_info["ok"] and agy_info["ok"])
     ready_with_ego_wakeup = bool(ready_without_ego and ego_info["installed"] and instance_id)
+    ready_with_dsh_relay = bool(py_ok and codex_info["ok"] and dsh_info["relay_ok"])
 
     return _emit(
         {
             "ok": ready_without_ego,
             "ready_without_ego": ready_without_ego,
             "ready_with_ego_wakeup": ready_with_ego_wakeup,
+            "ready_with_dsh_relay": ready_with_dsh_relay,
             "python": {
                 "version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
                 "ok": py_ok,
@@ -216,6 +323,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "codex": codex_info,
             "agy": agy_info,
             "ego_optional": ego_info,
+            "dsh_optional": dsh_info,
             "codex_hook_optional": hook_info,
             "active_groups": active_groups,
         },
@@ -228,6 +336,7 @@ def cmd_group_init(args: argparse.Namespace) -> int:
         args.group_id,
         args.project,
         project_name=args.name,
+        dsh_host_url=args.dsh_host_url,
         agy_hostname=args.agy_hostname,
         max_auto_hops=args.max_hops,
         home=args.home,
@@ -237,12 +346,17 @@ def cmd_group_init(args: argparse.Namespace) -> int:
 
 def cmd_group_bind(args: argparse.Namespace) -> int:
     ego_ids: dict[str, int | None] = {}
+    if args.ego_space_dsh is not None:
+        ego_ids["dsh"] = args.ego_space_dsh
     if args.ego_space_codex is not None:
         ego_ids["codex"] = args.ego_space_codex
     if args.ego_space_agy is not None:
         ego_ids["agy"] = args.ego_space_agy
     rec = update_group(
         args.group_id,
+        dsh_workspace_id=args.dsh_workspace,
+        dsh_session_id=args.dsh_session,
+        dsh_host_url=args.dsh_host_url,
         codex_project_id=args.codex_project,
         codex_thread_id=args.codex_thread,
         codex_permission_verified=args.codex_perm_verified,
@@ -267,6 +381,7 @@ def cmd_group_list(args: argparse.Namespace) -> int:
             for g in items
             if args.session
             in (
+                (g.get("dsh") or {}).get("session_id"),
                 (g.get("codex") or {}).get("thread_id"),
                 (g.get("agy") or {}).get("conversation_id"),
             )
@@ -282,20 +397,40 @@ def cmd_group_show(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    resolved_gid = _resolve_cli_group_id(args.group_id, home=args.home)
+    resolved_gid = _resolve_cli_group_id(args.group_id, dsh_home=args.dsh_home, home=args.home)
     rec = get_group(resolved_gid, home=args.home)
+    unread_dsh = len(list_inbox_messages(resolved_gid, for_role="dsh", unread_only=True, home=args.home))
     unread_agy = len(list_inbox_messages(resolved_gid, for_role="agy", unread_only=True, home=args.home))
     unread_codex = len(list_inbox_messages(resolved_gid, for_role="codex", unread_only=True, home=args.home))
     ego_bin = resolve_ego_bin()
+    dsh_bound = bool((rec.get("dsh") or {}).get("session_id"))
     report: dict[str, Any] = {
         "group_id": rec["group_id"],
         "project_path": rec["project_path"],
         "status": rec["status"],
         "ego_installed": bool(ego_bin),
-        "inbox_unread": {"agy": unread_agy, "codex": unread_codex},
+        "inbox_unread": {"dsh": unread_dsh, "agy": unread_agy, "codex": unread_codex},
+        "dsh": {
+            "bound": dsh_bound,
+            "session_id": (rec.get("dsh") or {}).get("session_id"),
+            "host_url": (rec.get("dsh") or {}).get("host_url") or args.dsh_host_url,
+            "checked": False,
+        },
         "codex": {"bound": bool(rec["codex"].get("thread_id")), "checked": False},
         "agy": {"bound": bool(rec["agy"].get("conversation_id")), "checked": False},
     }
+
+    if dsh_bound:
+        dsh_login = _dsh_login_bridge_path(args.dsh_home)
+        try:
+            health = check_dsh_native_host_health(
+                host_url=report["dsh"]["host_url"],
+                login_bridge_path=dsh_login,
+                timeout=2.5,
+            )
+            report["dsh"].update({"checked": True, "ok": bool(health.get("ok", True)), "relay": health})
+        except Exception as exc:
+            report["dsh"].update({"checked": True, "ok": False, "relay_note": str(exc)})
 
     if rec["codex"].get("thread_id"):
         try:
@@ -400,7 +535,7 @@ def _wait_for_reply(
                 "hop": latest.get("hop"),
             }
 
-        if for_role == "agy" and codex_tid and turn_id:
+        if for_role in ("agy", "dsh") and codex_tid and turn_id:
             try:
                 t_res = read_codex_turn_reply(
                     thread_id=codex_tid,
@@ -494,7 +629,7 @@ def cmd_pair(args: argparse.Namespace) -> int:
                     "cwd": canonical,
                     "full_access": bool(args.codex_full_access),
                 },
-                "next_commands": _next_commands(group_id),
+                "next_commands": _next_commands(group_id, has_dsh=bool((existing_group or {}).get("dsh", {}).get("session_id"))),
             }
         )
 
@@ -503,6 +638,7 @@ def cmd_pair(args: argparse.Namespace) -> int:
             group_id,
             canonical,
             project_name=proj_name,
+            dsh_host_url=args.dsh_host_url,
             home=args.home,
         )
     else:
@@ -605,7 +741,276 @@ def cmd_pair(args: argparse.Namespace) -> int:
             "ego_installed": bool(resolve_ego_bin()),
             "agy": rec["agy"],
             "codex": codex_result,
-            "next_commands": _next_commands(group_id),
+            "next_commands": _next_commands(group_id, has_dsh=bool((rec.get("dsh") or {}).get("session_id"))),
+        }
+    )
+
+
+def cmd_bootstrap(args: argparse.Namespace) -> int:
+    """Bootstrap DSH + Codex (+ optional AGY) native collaboration group from DSH Desktop."""
+    canonical = canonical_project_path(args.project or os.getcwd())
+    if not Path(canonical).is_dir():
+        raise ValueError(f"Project directory does not exist: {canonical}")
+    proj_name = (args.name or Path(canonical).name).strip() or Path(canonical).name
+
+    dsh_session = (args.dsh_session or os.environ.get("DSH_SESSION_ID") or "").strip()
+    if not dsh_session:
+        if args.dry_run:
+            dsh_session = "<dry-run-dsh-session>"
+        else:
+            raise ValueError("bootstrap requires --dsh-session <session_id> (or DSH_SESSION_ID env var)")
+
+    agy_home = Path(args.agy_home)
+    codex_home = Path(args.codex_home)
+    dsh_host_url = (args.dsh_host_url or DEFAULT_DSH_HOST_URL).rstrip("/")
+
+    existing_group = None
+    if args.group_id:
+        try:
+            existing_group = get_group(args.group_id, home=args.home)
+        except KeyError:
+            existing_group = None
+    if existing_group is None and dsh_session != "<dry-run-dsh-session>":
+        existing_group = find_group_by_dsh_session(dsh_session, home=args.home)
+
+    group_id = (
+        existing_group["group_id"]
+        if existing_group
+        else (args.group_id or derive_group_id(canonical, dsh_session))
+    )
+
+    ego_bin = resolve_ego_bin()
+    detected_agy = (
+        find_latest_agy_conversation_for_cwd(
+            canonical,
+            exclude_ids=_active_bound_session_ids("agy", exclude_group_id=group_id, home=args.home),
+            agy_app_home=agy_home,
+        )
+        if not args.skip_agy and (agy_home / "conversation_summaries.db").exists()
+        else None
+    )
+
+    if args.dry_run:
+        if args.skip_agy:
+            agy_plan: dict[str, Any] = {"action": "skipped", "reason": "skip_agy_flag"}
+        elif existing_group and (existing_group.get("agy") or {}).get("conversation_id") and not args.force_new_peers:
+            agy_plan = {
+                "action": "reuse_bound",
+                "conversation_id": existing_group["agy"]["conversation_id"],
+            }
+        elif detected_agy and (args.reuse_existing or not ego_bin):
+            agy_plan = {
+                "action": "reuse_local_db",
+                "conversation_id": detected_agy.get("conversation_id"),
+            }
+        elif ego_bin:
+            agy_plan = {"action": "bootstrap_via_ego", "cwd": canonical}
+        else:
+            agy_plan = {"action": "skipped_no_ego", "reason": "no_unbound_agy_and_no_ego"}
+
+        return _emit(
+            {
+                "ok": True,
+                "dry_run": True,
+                "group_id": group_id,
+                "project_path": canonical,
+                "project_name": proj_name,
+                "dsh": {
+                    "session_id": dsh_session,
+                    "workspace_id": args.dsh_workspace,
+                    "host_url": dsh_host_url,
+                },
+                "codex_plan": {
+                    "action": "reuse_bound"
+                    if (existing_group and (existing_group.get("codex") or {}).get("thread_id") and not args.force_new_peers)
+                    else ("reuse_or_thread_start" if args.reuse_existing else "thread_start"),
+                    "cwd": canonical,
+                    "full_access": bool(args.codex_full_access),
+                },
+                "agy_plan": agy_plan,
+                "next_commands": _next_commands(group_id, has_dsh=True),
+            }
+        )
+
+    if existing_group is None:
+        rec = init_group(
+            group_id,
+            canonical,
+            project_name=proj_name,
+            dsh_host_url=dsh_host_url,
+            home=args.home,
+        )
+    else:
+        existing_path = canonical_project_path(existing_group["project_path"])
+        if existing_path != canonical:
+            raise ValueError(
+                f"Existing group {group_id!r} belongs to project_path {existing_path!r}, refusing to rebind to {canonical!r}"
+            )
+        rec = existing_group
+
+    rec = update_group(
+        group_id,
+        dsh_workspace_id=args.dsh_workspace,
+        dsh_session_id=dsh_session,
+        dsh_host_url=dsh_host_url,
+        home=args.home,
+    )
+
+    title_hint = (
+        " ".join(args.session_title.strip().split())
+        if isinstance(args.session_title, str) and args.session_title.strip() and not is_placeholder_title(args.session_title)
+        else None
+    )
+
+    bound_codex = (rec.get("codex") or {}).get("thread_id")
+    need_codex = True
+    codex_result: dict[str, Any] = {}
+    if bound_codex and not args.force_new_peers:
+        try:
+            chk = check_codex_target(
+                thread_id=bound_codex,
+                expected_cwd=canonical,
+                codex_home=codex_home,
+            )
+            if chk.get("ok"):
+                need_codex = False
+                codex_result = {"ok": True, "already_bound": True, "thread_id": bound_codex, **chk}
+        except Exception:
+            need_codex = True
+
+    if need_codex:
+        codex_msg_id = str(uuid.uuid4())
+        codex_bootstrap_envelope = format_handoff_envelope(
+            from_peer="dsh",
+            to_peer="codex",
+            group_id=group_id,
+            body=(
+                f"协作组 `{group_id}`（项目：{proj_name}，目录：`{canonical}`）已由 DSH 会话 `{dsh_session}` 完成建组绑定。\n"
+                f"- 回传给 DSH：`/usr/bin/python3 -B {BRIDGE_SCRIPT} send {group_id} --from codex --to dsh --hop 2 --message-file <path>`\n"
+                "- 收到带 `[AGY-CODEX-BRIDGE]` 的任务消息后，请在本窗口完成分析/修改/检查，并按末尾 `[BRIDGE 回传指令]` 回传精简结论。\n"
+                "- 本条建组握手无需修改任何文件，仅在本窗口回复「Codex 已就位」即可。"
+            ),
+            message_id=codex_msg_id,
+            hop=1,
+            source_session_id=dsh_session,
+            expect_reply=False,
+        )
+        codex_result = bootstrap_codex_thread(
+            project_path=canonical,
+            title=title_hint,
+            bootstrap_prompt=codex_bootstrap_envelope,
+            reuse_existing=args.reuse_existing,
+            register_project=not args.skip_codex_app_register,
+            apply_full_permissions=bool(args.codex_full_access),
+            codex_home=codex_home,
+        )
+        rec = update_group(
+            group_id,
+            codex_thread_id=codex_result["thread_id"],
+            codex_thread_title=codex_result.get("title")
+            if (codex_result.get("title") and not is_placeholder_title(codex_result.get("title")))
+            else None,
+            codex_permission_verified=bool(codex_result.get("full_access_never")),
+            synced_title=title_hint,
+            home=args.home,
+        )
+
+    agy_result: dict[str, Any]
+    if args.skip_agy:
+        agy_result = {"ok": False, "skipped": True, "reason": "skip_agy_flag"}
+    else:
+        bound_agy = (rec.get("agy") or {}).get("conversation_id")
+        need_agy = True
+        agy_result = {}
+        if bound_agy and not args.force_new_peers:
+            try:
+                agy_chk = check_agy_local_conversation(
+                    bound_agy,
+                    expected_cwd=canonical,
+                    agy_app_home=agy_home,
+                )
+                if agy_chk.get("ok"):
+                    need_agy = False
+                    agy_result = {
+                        "ok": True,
+                        "already_bound": True,
+                        "conversationId": bound_agy,
+                        "projectId": agy_chk.get("project_id"),
+                        "conversationTitle": agy_chk.get("title"),
+                        **agy_chk,
+                    }
+            except Exception:
+                need_agy = True
+
+        if need_agy:
+            if detected_agy and (args.reuse_existing or not ego_bin):
+                agy_result = {
+                    "ok": True,
+                    "transport": "agy-local-db-reuse",
+                    "projectId": detected_agy.get("project_id"),
+                    "conversationId": detected_agy.get("conversation_id"),
+                    "conversationTitle": detected_agy.get("title"),
+                    "reused": True,
+                }
+            elif ego_bin:
+                exclude_ids = _active_bound_session_ids("agy", exclude_group_id=group_id, home=args.home)
+                agy_env = format_handoff_envelope(
+                    from_peer="dsh",
+                    to_peer="agy",
+                    group_id=group_id,
+                    body=(
+                        f"协作组 `{group_id}`（项目：{proj_name}，目录：`{canonical}`）已完成 DSH + Codex + AGY 联调建组。\n"
+                        f"- 派活给 Codex：`/usr/bin/python3 -B {BRIDGE_SCRIPT} send {group_id} --from agy --to codex --hop 1 --wait --message-file <path>`\n"
+                        f"- 回传给 DSH：`/usr/bin/python3 -B {BRIDGE_SCRIPT} send {group_id} --from agy --to dsh --hop 2 --message-file <path>`\n"
+                        "- 本条建组握手无需修改任何文件，仅在本窗口回复「AGY 已就位」即可。"
+                    ),
+                    message_id=str(uuid.uuid4()),
+                    hop=1,
+                    source_session_id=dsh_session,
+                    expect_reply=False,
+                )
+                try:
+                    agy_result = bootstrap_agy_conversation(
+                        group_id=group_id,
+                        sender_role="dsh",
+                        space_id=((rec.get("ego_spaces") or {}).get("dsh") or {}).get("space_id"),
+                        project_path=canonical,
+                        project_name=proj_name,
+                        session_title=title_hint,
+                        bootstrap_prompt=agy_env,
+                        reuse_existing=bool(args.reuse_existing),
+                        exclude_ids=exclude_ids,
+                        dry_run=False,
+                        home=args.home,
+                        agy_app_home=agy_home,
+                    )
+                except Exception as exc:
+                    agy_result = {"ok": False, "skipped": True, "reason": "agy_bootstrap_error", "error": str(exc)}
+            else:
+                agy_result = {"ok": False, "skipped": True, "reason": "skipped_no_ego"}
+
+        if agy_result.get("ok") and agy_result.get("conversationId"):
+            space_upd = {"dsh": agy_result["spaceId"]} if isinstance(agy_result.get("spaceId"), int) else None
+            rec = update_group(
+                group_id,
+                agy_project_id=agy_result.get("projectId"),
+                agy_conversation_id=str(agy_result["conversationId"]),
+                agy_conversation_title=agy_result.get("conversationTitle"),
+                ego_space_ids=space_upd,
+                home=args.home,
+            )
+
+    return _emit(
+        {
+            "ok": True,
+            "group_id": group_id,
+            "project_path": canonical,
+            "project_name": proj_name,
+            "ego_installed": bool(ego_bin),
+            "dsh": rec["dsh"],
+            "codex": codex_result,
+            "agy": agy_result,
+            "next_commands": _next_commands(group_id, has_dsh=True),
         }
     )
 
@@ -621,7 +1026,12 @@ def cmd_send(args: argparse.Namespace) -> int:
     if not body:
         raise ValueError("Message body is empty (pass --message, --message-file, or pipe stdin)")
 
-    resolved_gid = _resolve_cli_group_id(args.group_id, home=args.home)
+    resolved_gid = _resolve_cli_group_id(
+        args.group_id,
+        for_dsh_session=args.for_dsh_session,
+        dsh_home=args.dsh_home,
+        home=args.home,
+    )
     args.group_id = resolved_gid
     message_id = args.message_id or str(uuid.uuid4())
     expect_reply = not (args.no_reply_footer or args.one_way)
@@ -639,11 +1049,13 @@ def cmd_send(args: argparse.Namespace) -> int:
     if not args.dry_run:
         _maybe_auto_sync_agy_title(rec, home=args.home)
 
-    source_session = (
-        rec["codex"].get("thread_id")
-        if args.from_peer == "codex"
-        else rec["agy"].get("conversation_id")
-    )
+    if args.from_peer == "codex":
+        source_session = (rec.get("codex") or {}).get("thread_id")
+    elif args.from_peer == "dsh":
+        source_session = (rec.get("dsh") or {}).get("session_id")
+    else:
+        source_session = (rec.get("agy") or {}).get("conversation_id")
+
     max_auto_hops = int((rec.get("policy") or {}).get("max_auto_hops", DEFAULT_MAX_AUTO_HOPS))
     recorded_dedupe = rec.get("dedupe") or []
     if not args.dry_run and recorded_dedupe and recorded_dedupe[-1].get("message_id") == message_id:
@@ -664,7 +1076,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     sync_title_hint = (
         synced_title
         if (
-            args.from_peer == "codex"
+            args.from_peer in ("codex", "dsh")
             and args.to_peer == "agy"
             and synced_title
             and not is_placeholder_title(synced_title)
@@ -717,7 +1129,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             )
         prior_unread_ids = {
             str(m.get("message_id"))
-            for m in list_inbox_messages(args.group_id, for_role="agy", unread_only=True, home=args.home)
+            for m in list_inbox_messages(args.group_id, for_role=args.from_peer, unread_only=True, home=args.home)
             if m.get("message_id")
         }
         res = steer_codex_thread(
@@ -734,7 +1146,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         if args.wait and res.get("turn_id"):
             waited = _wait_for_reply(
                 group_id=args.group_id,
-                for_role="agy",
+                for_role=args.from_peer,
                 turn_id=str(res["turn_id"]),
                 since_message_ids=prior_unread_ids,
                 timeout=args.timeout,
@@ -839,11 +1251,144 @@ def cmd_send(args: argparse.Namespace) -> int:
             update_group(args.group_id, ego_space_ids={args.from_peer: res["spaceId"]}, home=args.home)
         return _emit({"message_id": message_id, **res, **send_meta})
 
+    if args.to_peer == "dsh":
+        dsh_sid = (rec.get("dsh") or {}).get("session_id")
+        if not dsh_sid:
+            raise RuntimeError(f"Group {args.group_id!r} has no bound dsh.session_id")
+        host_url = (rec.get("dsh") or {}).get("host_url") or args.dsh_host_url or DEFAULT_DSH_HOST_URL
+        login_bridge_path = _dsh_login_bridge_path(args.dsh_home)
+        dsh_transport = args.dsh_transport
+
+        if dsh_transport == "inbox":
+            if args.dry_run:
+                return _emit(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "transport": "local-inbox",
+                        "session_id": dsh_sid,
+                        "message_id": message_id,
+                        **send_meta,
+                        "envelope": envelope,
+                    }
+                )
+            inbox_entry = append_inbox_message(
+                args.group_id,
+                to_peer="dsh",
+                from_peer=args.from_peer,
+                message_id=message_id,
+                hop=args.hop,
+                envelope_mode=envelope_mode,
+                body=body,
+                envelope=envelope,
+                transport_note="local-inbox",
+                home=args.home,
+            )
+            return _emit(
+                {
+                    "ok": True,
+                    "transport": "local-inbox",
+                    "session_id": dsh_sid,
+                    "message_id": message_id,
+                    "inbox_file": inbox_entry["file"],
+                    "note": (
+                        "Saved to local DSH inbox. "
+                        f"Read with `bridge.py inbox {args.group_id} --for-role dsh --unread --mark-read`."
+                    ),
+                    **send_meta,
+                }
+            )
+
+        if dsh_transport == "native-frontend":
+            if not args.dry_run and not resolve_ego_bin():
+                raise RuntimeError(
+                    "Requested --dsh-transport native-frontend, but ego-browser is not installed "
+                    "(install Ego Lite at https://lite.ego.app/ or use --dsh-transport auto)"
+                )
+            sender_space = rec["ego_spaces"][args.from_peer]
+            res = send_via_ego_dsh_frontend(
+                group_id=args.group_id,
+                sender_role=args.from_peer,
+                space_id=sender_space.get("space_id"),
+                session_id=dsh_sid,
+                text=envelope,
+                host_url=host_url,
+                dry_run=args.dry_run,
+                home=args.home,
+                login_bridge_path=login_bridge_path,
+            )
+            if not args.dry_run and isinstance(res.get("spaceId"), int):
+                update_group(args.group_id, ego_space_ids={args.from_peer: res["spaceId"]}, home=args.home)
+            return _emit({"message_id": message_id, **res, **send_meta})
+
+        if args.dry_run:
+            return _emit(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "transport": "dsh-native-host",
+                    "dsh_transport_policy": dsh_transport,
+                    "session_id": dsh_sid,
+                    "host_url": host_url,
+                    "mode": args.dsh_mode,
+                    "message_id": message_id,
+                    **send_meta,
+                    "envelope": envelope,
+                }
+            )
+
+        try:
+            res = deliver_to_dsh_native_host(
+                host_url=host_url,
+                group_id=args.group_id,
+                session_id=dsh_sid,
+                expected_cwd=rec["project_path"],
+                from_peer=args.from_peer,
+                message_id=message_id,
+                hop=args.hop,
+                text=envelope,
+                mode=args.dsh_mode,
+                login_bridge_path=login_bridge_path,
+            )
+            return _emit({"transport": "dsh-native-host", "message_id": message_id, **res, **send_meta})
+        except RelayNotAvailableError as exc:
+            if dsh_transport == "native-host":
+                raise
+            inbox_entry = append_inbox_message(
+                args.group_id,
+                to_peer="dsh",
+                from_peer=args.from_peer,
+                message_id=message_id,
+                hop=args.hop,
+                envelope_mode=envelope_mode,
+                body=body,
+                envelope=envelope,
+                transport_note="local-inbox-fallback",
+                home=args.home,
+            )
+            return _emit(
+                {
+                    "ok": True,
+                    "transport": "local-inbox",
+                    "fallback_from": "dsh-native-host",
+                    "relay_note": str(exc),
+                    "session_id": dsh_sid,
+                    "message_id": message_id,
+                    "inbox_file": inbox_entry["file"],
+                    "note": (
+                        "DSH Host relay is unavailable; saved to local DSH inbox cleanly. "
+                        f"Read with `bridge.py inbox {args.group_id} --for-role dsh --unread --mark-read`, "
+                        "or install dsh-plugin for automatic native DSH wakeups."
+                    ),
+                    **send_meta,
+                }
+            )
+
     raise ValueError(f"Unsupported target peer: {args.to_peer}")
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
-    resolved_gid = _resolve_cli_group_id(args.group_id, home=args.home)
+    resolved_gid = _resolve_cli_group_id(args.group_id, dsh_home=args.dsh_home, home=args.home)
     res = _wait_for_reply(
         group_id=resolved_gid,
         for_role=args.for_role,
@@ -857,7 +1402,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 
 def cmd_inbox(args: argparse.Namespace) -> int:
-    resolved_gid = _resolve_cli_group_id(args.group_id, home=args.home)
+    resolved_gid = _resolve_cli_group_id(args.group_id, dsh_home=args.dsh_home, home=args.home)
     msgs = list_inbox_messages(
         resolved_gid,
         for_role=args.for_role,
@@ -880,7 +1425,7 @@ def cmd_codex_list(args: argparse.Namespace) -> int:
 
 
 def cmd_codex_last(args: argparse.Namespace) -> int:
-    resolved_gid = _resolve_cli_group_id(args.group_id, home=args.home)
+    resolved_gid = _resolve_cli_group_id(args.group_id, dsh_home=args.dsh_home, home=args.home)
     rec = get_group(resolved_gid, home=args.home)
     tid = (rec.get("codex") or {}).get("thread_id")
     if not tid:
@@ -939,7 +1484,7 @@ def _resolve_takeover_target(
         return rec, matched_role
 
     if not role:
-        raise ValueError("takeover requires --role (agy|codex) when --old-session is omitted")
+        raise ValueError("takeover requires --role (dsh|agy|codex) when --old-session is omitted")
 
     target_project = canonical_project_path(project or os.getcwd())
     by_proj = [
@@ -954,6 +1499,7 @@ def _resolve_takeover_target(
         candidates = [
             {
                 "group_id": g["group_id"],
+                "dsh": (g.get("dsh") or {}).get("session_id"),
                 "codex": (g.get("codex") or {}).get("thread_id"),
                 "agy": (g.get("agy") or {}).get("conversation_id"),
                 "updated_at": g.get("updated_at"),
@@ -987,7 +1533,16 @@ def cmd_takeover(args: argparse.Namespace) -> int:
     auto_created = False
     peer_check: dict[str, Any] = {"skipped": bool(args.skip_peer_check)}
 
-    if role == "agy":
+    if role == "dsh":
+        new_id = (args.new_session or os.environ.get("DSH_SESSION_ID") or "").strip()
+        if not new_id:
+            raise ValueError("DSH takeover requires --new-session <dsh_session_id> (or DSH_SESSION_ID)")
+        peer_check = {
+            "skipped": bool(args.skip_peer_check),
+            "session_id": new_id,
+            "workspace_id": args.dsh_workspace or (rec.get("dsh") or {}).get("workspace_id"),
+        }
+    elif role == "agy":
         new_id = (args.new_session or "").strip()
         if not new_id:
             exclude_ids = tuple(
@@ -1028,6 +1583,8 @@ def cmd_takeover(args: argparse.Namespace) -> int:
                     f"AGY ⇄ Codex 协作组 `{group_id}`（项目：{proj_name}，目录：`{project_path}`）已完成 AGY 席位接管新建。",
                     f"- Codex：`{(rec.get('codex') or {}).get('thread_id') or '未绑定'}`",
                 ]
+                if (rec.get("dsh") or {}).get("session_id"):
+                    handoff_lines.append(f"- DSH：`{rec['dsh']['session_id']}`")
                 if old_id:
                     handoff_lines.append(f"- 已替换旧 AGY 会话：`{old_id}`")
                 if old_handoff and old_handoff.get("transcript_path"):
@@ -1181,7 +1738,16 @@ def cmd_takeover(args: argparse.Namespace) -> int:
 
     updated = rec
     if not args.dry_run and not already_bound:
-        if role == "agy":
+        if role == "dsh":
+            updated = update_group(
+                group_id,
+                dsh_session_id=new_id,
+                dsh_workspace_id=args.dsh_workspace,
+                last_takeover=takeover_meta,
+                allow_rebind=args.allow_rebind,
+                home=args.home,
+            )
+        elif role == "agy":
             updated = update_group(
                 group_id,
                 agy_project_id=agy_project_id,
@@ -1208,16 +1774,16 @@ def cmd_takeover(args: argparse.Namespace) -> int:
 
     notify_result: dict[str, Any] = {"attempted": False}
     if args.notify and not args.dry_run and not already_bound:
-        if role == "agy" and (updated.get("codex") or {}).get("thread_id"):
+        notice_body = (
+            f"协作组 `{group_id}`（{updated.get('project_name') or project_path}）已完成 {role.upper()} 席位接管换绑：\n"
+            f"- 旧会话：`{old_id or '无'}`\n"
+            f"- 新会话：`{new_id}`\n"
+            "- `groups.json` 已更新。本条为状态同步，无需回复。"
+        )
+        if role in ("agy", "dsh") and (updated.get("codex") or {}).get("thread_id"):
             msg_id = str(uuid.uuid4())
-            notice_body = (
-                f"协作组 `{group_id}`（{updated.get('project_name') or project_path}）已完成 AGY 会话接管换绑：\n"
-                f"- 旧 AGY 会话：`{old_id or '无'}`\n"
-                f"- 新 AGY 会话：`{new_id}`\n"
-                "- `groups.json` 已更新，后续回传将发往该新会话。本条为状态同步，无需回复。"
-            )
             envelope = format_handoff_envelope(
-                from_peer="agy",
+                from_peer=role,
                 to_peer="codex",
                 group_id=group_id,
                 body=notice_body,
@@ -1243,6 +1809,57 @@ def cmd_takeover(args: argparse.Namespace) -> int:
                 "reason": "other peer reads updated groups.json automatically",
             }
 
+        if role in ("agy", "codex") and (updated.get("dsh") or {}).get("session_id"):
+            dsh_sid = updated["dsh"]["session_id"]
+            host_url = (updated.get("dsh") or {}).get("host_url") or args.dsh_host_url or DEFAULT_DSH_HOST_URL
+            dsh_msg_id = str(uuid.uuid4())
+            dsh_env = format_handoff_envelope(
+                from_peer=role,
+                to_peer="dsh",
+                group_id=group_id,
+                body=notice_body,
+                message_id=dsh_msg_id,
+                hop=2,
+                source_session_id=new_id,
+                expect_reply=False,
+            )
+            try:
+                dsh_res = deliver_to_dsh_native_host(
+                    host_url=host_url,
+                    group_id=group_id,
+                    session_id=dsh_sid,
+                    expected_cwd=project_path,
+                    from_peer=role,
+                    message_id=dsh_msg_id,
+                    hop=2,
+                    text=dsh_env,
+                    mode="auto",
+                    login_bridge_path=_dsh_login_bridge_path(args.dsh_home),
+                )
+                notify_result["dsh"] = {"attempted": True, "ok": True, "delivery": dsh_res}
+            except RelayNotAvailableError as exc:
+                inbox_entry = append_inbox_message(
+                    group_id,
+                    to_peer="dsh",
+                    from_peer=role,
+                    message_id=dsh_msg_id,
+                    hop=2,
+                    envelope_mode="status_update",
+                    body=notice_body,
+                    envelope=dsh_env,
+                    transport_note="local-inbox-fallback",
+                    home=args.home,
+                )
+                notify_result["dsh"] = {
+                    "attempted": True,
+                    "ok": True,
+                    "transport": "local-inbox",
+                    "relay_note": str(exc),
+                    "inbox_file": inbox_entry["file"],
+                }
+            except Exception as exc:
+                notify_result["dsh"] = {"attempted": True, "ok": False, "error": str(exc)}
+
     return _emit(
         {
             "ok": True,
@@ -1257,7 +1874,7 @@ def cmd_takeover(args: argparse.Namespace) -> int:
             "peer_check": peer_check,
             "handoff": handoff,
             "notify": notify_result,
-            "next_commands": _next_commands(group_id),
+            "next_commands": _next_commands(group_id, has_dsh=bool((updated.get("dsh") or {}).get("session_id"))),
             "group": _compact_group_view(updated, dedupe_tail=5),
         }
     )
@@ -1274,7 +1891,7 @@ def cmd_spaces_cleanup(args: argparse.Namespace) -> int:
         try:
             update_group(
                 args.group_id,
-                ego_space_ids={"codex": None, "agy": None},
+                ego_space_ids={"dsh": None, "codex": None, "agy": None},
                 home=args.home,
             )
         except KeyError:
@@ -1377,7 +1994,7 @@ def cmd_sync_title(args: argparse.Namespace) -> int:
 
     if not args.group_id:
         raise ValueError("sync-title requires group_id (or pass --all)")
-    resolved_gid = _resolve_cli_group_id(args.group_id, home=args.home)
+    resolved_gid = _resolve_cli_group_id(args.group_id, dsh_home=args.dsh_home, home=args.home)
     rec = get_group(resolved_gid, home=args.home)
     res = _sync_title_for_group(
         rec,
@@ -1395,9 +2012,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--home", default=None, help="Override bridge state dir (default: ~/.local/share/agy-codex-bridge)")
     parser.add_argument("--codex-home", default=str(CODEX_DIRECTORY), help="Override ~/.codex path")
     parser.add_argument("--agy-home", default=str(AGY_APP_HOME), help="Override ~/.gemini/antigravity path")
+    parser.add_argument("--dsh-home", default=str(DEFAULT_DSH_HOME), help="Override ~/.dsh path")
+    parser.add_argument("--dsh-host-url", default=DEFAULT_DSH_HOST_URL, help="DSH Host loopback URL (default: http://127.0.0.1:19387)")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Read-only environment check for AGY, Codex Desktop, and optional Ego Lite")
+    p_doc = sub.add_parser("doctor", help="Read-only environment check for AGY, Codex Desktop, optional Ego Lite & DSH")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_pair = sub.add_parser("pair", help="Pair an AGY conversation with a real Codex Desktop thread in one command")
@@ -1414,19 +2033,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_pair.add_argument("--dry-run", action="store_true")
     p_pair.set_defaults(func=cmd_pair)
 
-    p_grp = sub.add_parser("group", help="Manage AGY <-> Codex collaboration groups")
+    p_boot = sub.add_parser("bootstrap", help="Bootstrap DSH + Codex (+ optional AGY) collaboration group")
+    p_boot.add_argument("--project", default=None, help="Absolute project path (defaults to current working directory)")
+    p_boot.add_argument("--dsh-session", default=None, help="DSH session ID (defaults to DSH_SESSION_ID env)")
+    p_boot.add_argument("--dsh-workspace", default=None, help="Optional DSH workspace ID")
+    p_boot.add_argument("--dsh-host-url", default=DEFAULT_DSH_HOST_URL, help="DSH Host loopback URL")
+    p_boot.add_argument("--group-id", default=None, help="Optional explicit group_id")
+    p_boot.add_argument("--name", default=None, help="Human-readable project name")
+    p_boot.add_argument("--session-title", default=None, help="Optional title for created threads/conversations")
+    p_boot.add_argument("--reuse-existing", action="store_true", help="Reuse latest Codex/AGY sessions in cwd when available")
+    p_boot.add_argument("--force-new-peers", action="store_true", help="Force creating fresh peer sessions")
+    p_boot.add_argument("--skip-codex-app-register", action="store_true", help="Skip calling codex app <path>")
+    p_boot.add_argument("--codex-full-access", action="store_true", help="Request danger-full-access + never on new Codex thread")
+    p_boot.add_argument("--skip-agy", action="store_true", help="Only bind DSH + Codex without pairing AGY")
+    p_boot.add_argument("--dry-run", action="store_true")
+    p_boot.set_defaults(func=cmd_bootstrap)
+
+    p_grp = sub.add_parser("group", help="Manage AGY <-> Codex <-> DSH collaboration groups")
     grp_sub = p_grp.add_subparsers(dest="group_cmd", required=True)
 
     p_gi = grp_sub.add_parser("init", help="Create a new collaboration group")
     p_gi.add_argument("group_id")
     p_gi.add_argument("--project", required=True, help="Absolute project root path")
     p_gi.add_argument("--name", default=None)
+    p_gi.add_argument("--dsh-host-url", default=DEFAULT_DSH_HOST_URL)
     p_gi.add_argument("--agy-hostname", default=DEFAULT_AGY_HOSTNAME)
     p_gi.add_argument("--max-hops", type=int, default=DEFAULT_MAX_AUTO_HOPS)
     p_gi.set_defaults(func=cmd_group_init)
 
     p_gb = grp_sub.add_parser("bind", help="Bind native frontend session/project IDs to a group")
     p_gb.add_argument("group_id")
+    p_gb.add_argument("--dsh-workspace", default=None)
+    p_gb.add_argument("--dsh-session", default=None)
+    p_gb.add_argument("--dsh-host-url", default=None)
     p_gb.add_argument("--codex-project", default=None)
     p_gb.add_argument("--codex-thread", default=None)
     p_gb.add_argument("--codex-perm-verified", type=lambda v: v.lower() == "true", default=None)
@@ -1434,6 +2073,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gb.add_argument("--agy-conversation", default=None)
     p_gb.add_argument("--agy-title", default=None)
     p_gb.add_argument("--agy-hostname", default=None)
+    p_gb.add_argument("--ego-space-dsh", type=int, default=None)
     p_gb.add_argument("--ego-space-codex", type=int, default=None)
     p_gb.add_argument("--ego-space-agy", type=int, default=None)
     p_gb.add_argument("--max-hops", type=int, default=None, help="Update group policy.max_auto_hops (1..40)")
@@ -1443,7 +2083,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gl = grp_sub.add_parser("list", help="List collaboration groups (compact newest-first by default)")
     p_gl.add_argument("--all", action="store_true", help="Include archived groups")
-    p_gl.add_argument("--session", default=None, help="Filter to the group owning this Codex/AGY session ID")
+    p_gl.add_argument("--session", default=None, help="Filter to the group owning this DSH/Codex/AGY session ID")
     p_gl.add_argument("--full", action="store_true", help="Include full dedupe history arrays")
     p_gl.set_defaults(func=cmd_group_list)
 
@@ -1452,15 +2092,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_gs.add_argument("--full", action="store_true", help="Include full dedupe history array")
     p_gs.set_defaults(func=cmd_group_show)
 
-    p_chk = sub.add_parser("check", help="Read-only health check for bound Codex & AGY sessions")
+    p_chk = sub.add_parser("check", help="Read-only health check for bound DSH, Codex & AGY sessions")
     p_chk.add_argument("group_id", help="Group ID, or 'auto'")
     p_chk.add_argument("--check-ego", action="store_true", help="Also query optional Ego managed spaces")
     p_chk.set_defaults(func=cmd_check)
 
-    p_send = sub.add_parser("send", help="Send a direct frontend handoff between bound AGY & Codex sessions")
+    p_send = sub.add_parser("send", help="Send a direct frontend handoff between bound AGY, Codex & DSH sessions")
     p_send.add_argument("group_id", help="Group ID, or 'auto'")
     p_send.add_argument("--from", dest="from_peer", required=True, choices=ROLES)
     p_send.add_argument("--to", dest="to_peer", required=True, choices=ROLES)
+    p_send.add_argument("--for-dsh-session", default=None, help="Explicit DSH session ID for group auto resolution")
     p_send.add_argument("--message", default=None, help="Inline text (otherwise read from --message-file or stdin)")
     p_send.add_argument("--message-file", default=None, help="Read UTF-8 message body from a local file")
     p_send.add_argument("--message-id", default=None)
@@ -1480,6 +2121,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Delivery channel when --to agy: auto (Ego if installed, else local-inbox), inbox, or ego",
     )
     p_send.add_argument(
+        "--dsh-mode",
+        choices=("auto", "followup", "steer"),
+        default="auto",
+        help="Delivery mode when --to dsh host relay",
+    )
+    p_send.add_argument(
+        "--dsh-transport",
+        choices=("auto", "native-host", "inbox", "native-frontend"),
+        default="auto",
+        help="Delivery channel when --to dsh: auto (native-host then inbox fallback), native-host, inbox, or native-frontend",
+    )
+    p_send.add_argument(
         "--codex-idle-mode",
         choices=("start", "refuse"),
         default="start",
@@ -1496,7 +2149,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait = sub.add_parser("wait", help="Wait for peer reply via local inbox and/or Codex turn completion")
     p_wait.add_argument("group_id", help="Group ID, or 'auto'")
     p_wait.add_argument("--for-role", choices=ROLES, default="agy")
-    p_wait.add_argument("--turn-id", default=None, help="Codex turn ID to monitor when --for-role agy")
+    p_wait.add_argument("--turn-id", default=None, help="Codex turn ID to monitor when --for-role agy|dsh")
     p_wait.add_argument("--timeout", type=float, default=600.0)
     p_wait.add_argument("--poll-interval", type=float, default=1.5)
     p_wait.set_defaults(func=cmd_wait)
@@ -1510,20 +2163,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_to = sub.add_parser(
         "takeover",
-        help="Replace one bound peer session (agy|codex) in an active group with a healthy replacement",
+        help="Replace one bound peer session (dsh|agy|codex) in an active group with a healthy replacement",
     )
-    p_to.add_argument("--role", choices=ROLES, default=None, help="Peer role to replace (agy|codex)")
+    p_to.add_argument("--role", choices=ROLES, default=None, help="Peer role to replace (dsh|agy|codex)")
     p_to.add_argument("--group", default=None, help="Explicit group_id (otherwise resolved by --old-session or cwd)")
     p_to.add_argument("--project", default=None, help="Project directory path (defaults to cwd)")
     p_to.add_argument("--old-session", default=None, help="Previous bound session ID being replaced")
     p_to.add_argument("--new-session", default=None, help="New replacement session ID")
     p_to.add_argument("--new-title", default=None, help="Optional replacement title for AGY")
+    p_to.add_argument("--dsh-workspace", default=None, help="Optional replacement DSH workspace ID when --role dsh")
     p_to.add_argument("--skip-peer-check", action="store_true", help="Skip local peer existence/cwd verification")
     p_to.add_argument("--allow-rebind", action="store_true", help="Allow moving an ID already owned by another active group")
     p_to.add_argument("--create", action="store_true", help="Create a fresh peer session instead of reusing existing")
     p_to.add_argument("--no-auto-create", action="store_true", help="Fail instead of auto-creating")
     p_to.add_argument("--codex-full-access", action="store_true", help="Pass danger-full-access + never if creating Codex thread")
-    p_to.add_argument("--notify", action="store_true", help="Notify Codex after AGY takeover")
+    p_to.add_argument("--notify", action="store_true", help="Notify peer sessions after takeover")
     p_to.add_argument("--dry-run", action="store_true")
     p_to.set_defaults(func=cmd_takeover)
 

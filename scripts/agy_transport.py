@@ -31,6 +31,7 @@ import zlib
 
 from registry import (
     MANAGED_SPACE_PREFIX,
+    ROLES,
     bridge_home,
     file_lock,
     space_name_for,
@@ -39,6 +40,9 @@ from registry import (
 )
 
 AGY_APP_HOME = Path.home() / ".gemini" / "antigravity"
+DSH_LOGIN_BRIDGE_PATH = Path(
+    os.environ.get("DSH_LOGIN_BRIDGE_PATH") or (Path.home() / ".dsh" / ".private" / "web-login.json")
+)
 REMOTE_CONTROL_ORIGIN = "https://antigravity.google.com"
 EGO_BIN = "ego-browser"
 PRE_SEND_RETRYABLE_ERRORS = frozenset(
@@ -1229,3 +1233,131 @@ def cleanup_group_ego_spaces(
             "target_spaces": [space_name_for(group_id, r) for r in ROLES],
         }
     return run_ego_script(script, ego_bin=ego_bin)
+
+
+def build_dsh_native_frontend_send_script(
+    *,
+    group_id: str,
+    sender_role: str,
+    space_id: int | None,
+    session_id: str,
+    text: str,
+    host_url: str = "http://127.0.0.1:19387",
+    login_bridge_path: Path = DSH_LOGIN_BRIDGE_PATH,
+) -> str:
+    """Optional Ego ESM script to deliver directly via DSH Desktop's native Web frontend."""
+    parsed = urlsplit(host_url)
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError(f"DSH native frontend must be local loopback HTTP, got {host_url!r}")
+    name = assert_managed_space_name(space_name_for(group_id, sender_role), group_id)
+    cfg = {
+        "spaceName": name,
+        "knownSpaceId": space_id,
+        "hostOrigin": host_url.rstrip("/"),
+        "sessionId": session_id,
+        "loginBridgePath": str(login_bridge_path),
+        "text": text,
+    }
+    return (
+        "const { readFileSync } = await import('node:fs');\n"
+        f"const CFG = {json.dumps(cfg, ensure_ascii=False)};\n"
+        "const spaces = await listTaskSpaces();\n"
+        "let entry = CFG.knownSpaceId !== null\n"
+        "  ? spaces.find((s) => s.id === CFG.knownSpaceId && s.name === CFG.spaceName)\n"
+        "  : undefined;\n"
+        "if (!entry) entry = spaces.find((s) => s.name === CFG.spaceName);\n"
+        "if (entry && entry.ownership === 'user') {\n"
+        "  throw new Error(`Refusing to touch user-owned space ${entry.id} (${entry.name})`);\n"
+        "}\n"
+        "const task = !entry\n"
+        "  ? await taskSpace(CFG.spaceName)\n"
+        "  : entry.ownership === 'agentDelegatedToUser'\n"
+        "    ? await takeOverTaskSpace(entry.id)\n"
+        "    : await taskSpace(entry.id);\n"
+        "const pages = await task.pages();\n"
+        "let page = null;\n"
+        "for (const p of pages) {\n"
+        "  if (String(await p.url()).startsWith(CFG.hostOrigin)) { page = p; break; }\n"
+        "}\n"
+        "if (!page) page = pages[0] ?? (await task.newPage());\n"
+        "const targetUrl = `${CFG.hostOrigin}/?session=${encodeURIComponent(CFG.sessionId)}`;\n"
+        "const currentUrl = String(await page.url());\n"
+        "const authenticate = async () => {\n"
+        "  const bridge = JSON.parse(readFileSync(CFG.loginBridgePath, 'utf8'));\n"
+        "  await page.goto(bridge.authenticatedUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });\n"
+        "  await page.waitForTimeout(1500);\n"
+        "};\n"
+        "if (!currentUrl.startsWith(CFG.hostOrigin)) {\n"
+        "  await authenticate();\n"
+        "}\n"
+        "await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });\n"
+        "await page.waitForTimeout(2000);\n"
+        "const needsReauth = await page.evaluate(() => /dsh web authentication required/i.test(document.body?.innerText || ''));\n"
+        "if (needsReauth) {\n"
+        "  await authenticate();\n"
+        "  await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });\n"
+        "  await page.waitForTimeout(2500);\n"
+        "}\n"
+        "const check = await page.evaluate((sid) => {\n"
+        "  const u = new URL(window.location.href);\n"
+        "  const okSession = u.searchParams.get('session') === sid;\n"
+        "  const box = document.querySelector('div[role=\"textbox\"][contenteditable=\"true\"], div[role=\"textbox\"]');\n"
+        "  if (okSession && box) box.focus();\n"
+        "  return { okSession, hasBox: Boolean(box), title: document.title, cleanUrl: `${u.origin}${u.pathname}?session=${encodeURIComponent(u.searchParams.get('session') || '')}` };\n"
+        "}, CFG.sessionId);\n"
+        "if (!check.okSession || !check.hasBox) {\n"
+        "  console.log(JSON.stringify({ ok: false, error: 'DSH_TARGET_SESSION_NOT_READY', spaceId: task.spaceId, check }));\n"
+        "} else {\n"
+        "  await page.keyboard.insertText(CFG.text);\n"
+        "  await page.waitForTimeout(300);\n"
+        "  const clicked = await page.evaluate(() => {\n"
+        "    const btn = document.querySelector('button[aria-label=\"发送消息\"]');\n"
+        "    if (!btn || btn.disabled) return false;\n"
+        "    btn.click();\n"
+        "    return true;\n"
+        "  });\n"
+        "  if (!clicked) await page.keyboard.press('Enter');\n"
+        "  await page.waitForTimeout(800);\n"
+        "  console.log(JSON.stringify({ ok: true, transport: 'ego-dsh-native-frontend', spaceId: task.spaceId, spaceName: CFG.spaceName, sessionId: CFG.sessionId, title: check.title, cleanUrl: check.cleanUrl }));\n"
+        "}\n"
+    )
+
+
+def send_via_ego_dsh_frontend(
+    *,
+    group_id: str,
+    sender_role: str,
+    space_id: int | None,
+    session_id: str,
+    text: str,
+    host_url: str = "http://127.0.0.1:19387",
+    dry_run: bool = False,
+    home: Path | None = None,
+    ego_bin: str = EGO_BIN,
+    login_bridge_path: Path = DSH_LOGIN_BRIDGE_PATH,
+) -> dict[str, Any]:
+    script = build_dsh_native_frontend_send_script(
+        group_id=group_id,
+        sender_role=sender_role,
+        space_id=space_id,
+        session_id=session_id,
+        text=text,
+        host_url=host_url,
+        login_bridge_path=login_bridge_path,
+    )
+    space_name = space_name_for(group_id, sender_role)
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "transport": "ego-dsh-native-frontend",
+            "space_name": space_name,
+            "session_id": session_id,
+            "host_url": host_url.rstrip("/"),
+            "script_length": len(script),
+        }
+    with file_lock(space_lock_path(group_id, sender_role, home=home)):
+        result = run_ego_script(script, ego_bin=ego_bin)
+        if not result.get("ok"):
+            raise RuntimeError(f"Ego DSH send failed ({result.get('error')}): {json.dumps(result, ensure_ascii=False)}")
+        return result
